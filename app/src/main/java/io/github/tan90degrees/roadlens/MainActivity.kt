@@ -58,7 +58,9 @@ class MainActivity:ComponentActivity() {
         val model by manager.state.collectAsState()
         var managing by rememberSaveable { mutableStateOf(false) }
         var options by remember { mutableStateOf(false) }
-        val busy=active || replay!=null
+        var testing by remember { mutableStateOf(false) }
+        var diagnostics by rememberSaveable { mutableStateOf("") }
+        val busy=active || replay!=null || testing
         val service=Intent(this,LensService::class.java)
         fun begin() {
             startForegroundService(service.putExtra("way",way.name).putExtra("lead",lead).putExtra("voice",voice))
@@ -82,7 +84,7 @@ class MainActivity:ComponentActivity() {
             verticalArrangement=Arrangement.spacedBy(14.dp)) {
             Row(verticalAlignment=Alignment.CenterVertically) {
                 Text("RoadLens",fontSize=28.sp,modifier=Modifier.weight(1f))
-                Text(if(active) "●  实时观察" else if(busy) "●  视频回放" else "本地识别",color=mint)
+                Text(if(active) "●  实时观察" else if(testing) "硬件自检" else if(busy) "●  视频回放" else "本地识别",color=mint)
             }
             OutlinedButton({ managing=true },Modifier.fillMaxWidth()) {
                 Text("模型管理",Modifier.weight(1f))
@@ -93,6 +95,30 @@ class MainActivity:ComponentActivity() {
                     model.bytes>0 -> "已暂停"
                     else -> "内置模型"
                 }+"   ›")
+            }
+            OutlinedButton(enabled=!busy && model.idle,modifier=Modifier.fillMaxWidth(),onClick={
+                testing=true
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.Default) {
+                            probeModels(applicationContext) { line ->
+                                runOnUiThread { diagnostics=line }
+                            }
+                        }
+                    } catch(e:Exception) {
+                        diagnostics="自检中断 · "+e.message
+                    } finally { testing=false }
+                }
+            }) { Text(if(testing) "硬件自检中…" else "GPU / NPU 硬件自检") }
+            if(diagnostics.isNotEmpty()) {
+                Text(diagnostics,color=muted,fontSize=13.sp)
+                Row {
+                    TextButton({
+                        getSystemService(android.content.ClipboardManager::class.java)
+                            .setPrimaryClip(android.content.ClipData.newPlainText("RoadLens", diagnostics))
+                    }) { Text("复制报告") }
+                    if(!testing) TextButton({ diagnostics="" }) { Text("收起") }
+                }
             }
             Preview(screen)
             Text(screen.message,fontSize=20.sp)
@@ -134,18 +160,18 @@ class MainActivity:ComponentActivity() {
                 setting("zoom","远灯分区复检",true)
                 setting("strict","无可靠车道线时静默")
                 setting("night","夜间降低曝光 · 相机支持时")
-                setting("gpu","GPU · 通用物体检测")
-                setting("npu","NNAPI · 尝试硬件加速 ONNX")
-                Text("实际分配由设备驱动决定，部分算子可能使用 CPU。",fontSize=13.sp,color=muted)
+                setting("gpu","GPU · 内置及外置模型")
+                setting("npu","NPU · 优先尝试芯片加速")
+                Text("同时开启时优先 NPU，再尝试 GPU。委托成功仍可能有部分算子在 CPU 执行。",fontSize=13.sp,color=muted)
             }
-            Button(onClick={
+            Button(enabled=!testing,onClick={
                 when {
                     active -> stopService(service)
                     replay!=null -> replay?.cancel()
                     checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED -> begin()
                     else -> grant.launch(Manifest.permission.CAMERA)
                 }
-            },modifier=Modifier.fillMaxWidth().height(54.dp)) { Text(if(busy) "停止" else "启动相机") }
+            },modifier=Modifier.fillMaxWidth().height(54.dp)) { Text(if(testing) "自检中" else if(busy) "停止" else "启动相机") }
             if(!busy) OutlinedButton({ video.launch(arrayOf("video/*")) },Modifier.fillMaxWidth()) {
                 Text("选择本地视频回放")
             }

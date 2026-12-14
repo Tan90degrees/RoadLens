@@ -4,16 +4,34 @@ Android 10+ / ARM64 的离线交通灯视觉实验。手机后摄和本地视频
 
 ## 运行
 
-1. 准备 JDK 17、Android SDK 35，设置 ANDROID_HOME。
+1. 准备 Linux x86_64、Python 3.12 虚拟环境、JDK 17、Android SDK 35，设置 ANDROID_HOME。
 2. 在仓库根目录执行以下命令。首次构建需要联网下载依赖及内置模型。相机和回放识别均可离线运行，可选模型支持联网下载或本地导入。
 
 ```bash
+python3 -m pip install -r tools/requirements.txt
 bash prepare-model.sh
 ./gradlew testDebugUnitTest assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-也可从 Actions 的 Android 工作流下载 RoadLens-debug。模型文件不进入版本库，构建前会检查 SHA-256。使用 Google [EfficientDet-Lite0 INT8](https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite)，再分发模型前请核实第三方许可。仓库 Apache-2.0 许可适用于自有代码。
+也可从 Actions 的 Android 工作流下载 RoadLens-debug。模型文件不进入版本库，构建前会检查 SHA-256。使用 Google [EfficientDet-Lite0 FP32](https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite)，再分发模型前请核实第三方许可。仓库 Apache-2.0 许可适用于自有代码。
+
+## 0.4 加速与诊断
+
+在「模型管理」下载 TrafficRules 后，停止相机和回放，点首页「GPU / NPU 硬件自检」。不用授予相机权限。自检依次使用灰色合成图单独运行每个后端两次，第二次检查输出并报告耗时。点击「复制报告」可以保留设备、模型、后端和错误信息。首次编译可能较慢。自检不修改识别配置，也无法衡量识别精度。
+
+| 模型 | GPU / NPU | 回退 |
+|---|---|---|
+| EfficientDet-Lite0 | LiteRT CompiledModel，固定 320×320×3 浮点输入，独立解码检测框 | LiteRT CPU |
+| Autoware Comlops | LiteRT 256×256，灯组候选存在时运行 | ONNX Runtime |
+| TrafficRules | LiteRT 640×480，设备端重建卷积权重，Kotlin 解码检测头 | ONNX Runtime |
+
+在「加速与夜间设置」中单独开启 GPU 可以隔离测试。两个开关同时开启时优先请求 NPU，再尝试 GPU。ONNX 模型在 NPU 开关开启时还会尝试 NNAPI，最后回退到 CPU。每个模型独立选择后端。运行失败后同一输入会交给下一个后端，失败原因在预览下方显示。自检只测试指定后端，不执行上述重试。
+
+- 委托标签表示指定后端创建且完成了推理，不能据此认定所有算子都在该芯片执行。NNAPI 的具体设备分配未知。耗时不含相机采集、前处理和首次编译，不能直接当作帧率。
+- 包含 LiteRT GPU、MediaTek 和 Qualcomm 插件以及针对 SM8650 的 QNN HTP V75 运行库。MT6983 依赖手机系统的 NeuroPilot 库。支持情况受 SoC、ROM、驱动和算子限制。厂商二进制各自适用其上游许可。
+- 构建脚本临时获取固定 SHA-256 的 TrafficRules ONNX 并生成图结构和权重装配表。APK 不包含外置模型训练权重。下载或导入成功后，运行时从 ONNX 提取权重并核对重建文件的哈希。工具只适配固定模型版本，自行替换文件不会生效。
+- 图转换以 ONNX Runtime 和 LiteRT CPU 对照检查。两组固定随机输入不代表实拍准确率，也不证明设备端加速成功。
 
 ## 先用视频验证
 
@@ -21,7 +39,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 启动相机需要相机权限。保持手机安装方向不变。切换至导航应用后由相机前台服务继续分析，返回应用或通过通知停止。部分系统需开启通知才能看到通知栏操作。默认双提示音表示候选灯色变化，单提示音表示前车位置变化。语音只选择本地中文音色，不可用时回退提示音。默认不保存画面，不申请定位权限。应用声明 INTERNET 权限以支持用户发起的模型下载。相机图像与回放数据仅在本机分析。
 
-## 0.3 模型管理
+## 模型管理
 
 从首页点「模型管理」进入。TrafficRules v2.0.0 FP32 的权重来自作者的 [GitHub Release](https://github.com/LIU42/TrafficRules/releases/tag/v2.0.0)，大小约 10.06 MiB。设备无法连接 GitHub 时，可在同一页面导入原版 detection-fp32.onnx。
 
@@ -39,7 +57,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 - 默认使用 EfficientDet-Lite0 找灯组，内置 [Autoware Foundation Comlops](https://huggingface.co/AutowareFoundation/traffic_light_classifier) 分析灯泡颜色、形状和箭头角度。模型卡标注 Apache-2.0，原始权重未修改，来源版本和校验值见 prepare-model.sh。按单灯形状排除行人、数字、掉头、斜箭头和叉形候选。未检出灯泡时回退到原图颜色和形状模板。无法保证排除所有行人灯。
 - 可选 [TrafficRules v2.0.0](https://github.com/LIU42/TrafficRules/releases/tag/v2.0.0)。可在应用内直接下载或手动导入。只接受该版本 SHA-256 匹配的文件。应用将模型保存在私有目录，关闭开关即恢复默认方案。此文件未随包分发。作者声明训练集较小，使用前请核实许可。八类覆盖圆、左、直、右各两态，没有独立黄灯类。像素色与模型冲突时静默。
-- CPU 默认开启。GPU 开关只影响 MediaPipe 通用检测，使用 TrafficRules 且关闭前车检测时不会运行通用检测。NNAPI 可请求 ONNX 硬件分区，实际可能由 NPU、GPU 或部分 CPU 执行。界面的请求状态不能证明 NPU 命中。Android 15 起 NNAPI 已弃用，保留 CPU 路径。驱动创建或运行失败时尝试回退，不承诺加速。
 - 夜间模式请求约 -0.7 EV，相机仅支持离散档位时按设备范围取值。裁剪区高亮白色占比超过 22% 即放弃该次形状判断。该策略可能增加漏报，无法恢复已丢失的图像信息。
 
 ## 能力边界

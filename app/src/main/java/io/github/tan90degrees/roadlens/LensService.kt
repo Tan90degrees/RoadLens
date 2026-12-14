@@ -129,9 +129,9 @@ class LensService:LifecycleService() {
                 else -> 100L
             }
             main.post {
-                if(!closed && SystemClock.elapsedRealtime()-t<500) {
+                if(!closed) {
                     Monitor.view.value=Screen(way.label+" · "+reading.result.status,preview,reading)
-                    reading.result.cue?.let {
+                    reading.result.cue?.takeIf { SystemClock.elapsedRealtime()-t<500 }?.let {
                         if(!spoken || tts?.speak(it,TextToSpeech.QUEUE_FLUSH,null,"cue")!=TextToSpeech.SUCCESS)
                             tone?.startTone(if(it.startsWith("前车")) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_BEEP2,400)
                     }

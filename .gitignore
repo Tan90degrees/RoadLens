@@ -35,3 +35,6 @@ google-services.json
 *.hprof
 /app/src/main/assets/road.tflite
 /app/src/main/assets/lamp.onnx
+/app/src/main/assets/lamp.tflite
+/app/src/main/assets/traffic.plan.gz
+tools/__pycache__/
