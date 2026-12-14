@@ -2,41 +2,10 @@ package io.github.tan90degrees.roadlens
 
 import ai.onnxruntime.*
 import ai.onnxruntime.providers.NNAPIFlags
-import android.content.Context
 import android.graphics.Bitmap
-import android.net.Uri
-import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.MessageDigest
 import java.util.EnumSet
-
-object TrafficRules {
-    const val SHA="a730d7ef1db25a32ca10841e5ef9cf748ba6d4559af8d58f016d1ef4988fd5a5"
-    fun model(context:Context)=File(context.filesDir,"traffic-v2.onnx")
-    fun install(context:Context,uri:Uri) {
-        val tmp=File.createTempFile("import",".onnx",context.filesDir)
-        try {
-            val digest=MessageDigest.getInstance("SHA-256")
-            context.contentResolver.openInputStream(uri)!!.use { input ->
-                tmp.outputStream().use { file ->
-                    val block=ByteArray(65536)
-                    var total=0
-                    while(true) {
-                        val count=input.read(block)
-                        if(count<0) break
-                        total+=count
-                        require(total<12582912)
-                        digest.update(block,0,count)
-                        file.write(block,0,count)
-                    }
-                }
-            }
-            require(digest.digest().joinToString("") { "%02x".format(it) }==SHA)
-            check(tmp.renameTo(model(context)))
-        } finally { tmp.delete() }
-    }
-}
 
 // Sessions belong to one analysis worker. Never infer hardware placement from session creation.
 class Network(private val bytes:ByteArray,private val w:Int,private val h:Int,accelerate:Boolean):AutoCloseable {

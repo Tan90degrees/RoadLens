@@ -18,8 +18,12 @@ class Vision(private val context: Context, way: Way, private val follow: Boolean
     private val strict=prefs.getBoolean("strict",false)
     private val zoom=prefs.getBoolean("zoom",true)
     private var gpu=prefs.getBoolean("gpu",false)
-    private val custom=prefs.getBoolean("custom",false) && TrafficRules.model(context).isFile
-    private val network=if(custom) Network(TrafficRules.model(context).readBytes(),640,480,useDriver)
+    private val weights=if(prefs.getBoolean("custom",false)) {
+        runCatching { TrafficRules.model(context.filesDir).readBytes() }.getOrNull()
+            ?.takeIf { it.size.toLong()==TrafficRules.SIZE }
+    } else null
+    private val custom=weights!=null
+    private val network=if(custom) Network(requireNotNull(weights),640,480,useDriver)
         else Network(context.assets.open("lamp.onnx").use { it.readBytes() },256,256,useDriver)
     private fun detector()=ObjectDetector.createFromOptions(context,
         ObjectDetector.ObjectDetectorOptions.builder()

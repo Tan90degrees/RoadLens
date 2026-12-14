@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.*
@@ -53,22 +54,11 @@ class MainActivity:ComponentActivity() {
         val screen by Monitor.view.collectAsState()
         val scope=rememberCoroutineScope()
         var replay by remember { mutableStateOf<Job?>(null) }
-        var importing by remember { mutableStateOf(false) }
-        var installed by remember { mutableStateOf(TrafficRules.model(this).isFile) }
+        val manager=(application as RoadLensApp).models
+        val model by manager.state.collectAsState()
+        var managing by rememberSaveable { mutableStateOf(false) }
         var options by remember { mutableStateOf(false) }
-        val busy=active || replay!=null || importing
-        val importer=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if(uri!=null && !busy) scope.launch {
-                importing=true
-                try {
-                    withContext(Dispatchers.IO) { TrafficRules.install(this@MainActivity,uri) }
-                    installed=true
-                    Monitor.view.value=Screen("校验通过，请开启 TrafficRules")
-                } catch(e:Exception) {
-                    Monitor.view.value=Screen("导入失败，请使用 v2.0.0 detection-fp32.onnx")
-                } finally { importing=false }
-            }
-        }
+        val busy=active || replay!=null
         val service=Intent(this,LensService::class.java)
         fun begin() {
             startForegroundService(service.putExtra("way",way.name).putExtra("lead",lead).putExtra("voice",voice))
@@ -84,11 +74,25 @@ class MainActivity:ComponentActivity() {
                 finally { replay=null }
             }
         }
+        if(managing) {
+            ModelCenter(manager,model,busy) { managing=false }
+            return
+        }
         Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement=Arrangement.spacedBy(14.dp)) {
             Row(verticalAlignment=Alignment.CenterVertically) {
                 Text("RoadLens",fontSize=28.sp,modifier=Modifier.weight(1f))
-                Text(if(active) "●  实时观察" else if(busy) "●  视频回放" else "本机离线",color=mint)
+                Text(if(active) "●  实时观察" else if(busy) "●  视频回放" else "本地识别",color=mint)
+            }
+            OutlinedButton({ managing=true },Modifier.fillMaxWidth()) {
+                Text("模型管理",Modifier.weight(1f))
+                Text(when {
+                    model.phase==Phase.FETCHING -> "下载中 ${model.bytes*100/TrafficRules.SIZE}%"
+                    !model.idle -> "处理中"
+                    model.enabled -> "TrafficRules"
+                    model.bytes>0 -> "已暂停"
+                    else -> "内置模型"
+                }+"   ›")
             }
             Preview(screen)
             Text(screen.message,fontSize=20.sp)
@@ -118,7 +122,7 @@ class MainActivity:ComponentActivity() {
                 Text("离线语音（默认提示音）",Modifier.weight(1f))
                 Switch(voice,{ voice=it; prefs.edit().putBoolean("voice",it).apply() },enabled=!busy)
             }
-            TextButton({ options=!options }) { Text(if(options) "收起识别设置" else "模型、加速与夜间设置") }
+            TextButton({ options=!options }) { Text(if(options) "收起识别设置" else "加速与夜间设置") }
             if(options) {
                 @Composable fun setting(key:String,title:String,initial:Boolean=false) {
                     var enabled by remember(key) { mutableStateOf(prefs.getBoolean(key,initial)) }
@@ -133,10 +137,8 @@ class MainActivity:ComponentActivity() {
                 setting("gpu","GPU · 通用物体检测")
                 setting("npu","NNAPI · 尝试硬件加速 ONNX")
                 Text("实际分配由设备驱动决定，部分算子可能使用 CPU。",fontSize=13.sp,color=muted)
-                if(installed) setting("custom","使用 TrafficRules v2.0.0")
-                OutlinedButton({ importer.launch(arrayOf("*/*")) },enabled=!busy) { Text("导入 detection-fp32.onnx") }
             }
-            Button(enabled=!importing,onClick={
+            Button(onClick={
                 when {
                     active -> stopService(service)
                     replay!=null -> replay?.cancel()
