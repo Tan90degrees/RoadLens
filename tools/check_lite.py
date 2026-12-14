@@ -10,7 +10,7 @@ from ai_edge_litert.interpreter import Interpreter
 from lite_models import ASSETS
 
 def materialize(data):
-    with gzip.open(ASSETS/"traffic.plan.gz") as f:
+    with gzip.open(ASSETS/"traffic.rlp") as f:
         size, count = struct.unpack(">II",f.read(8))
         expected = f.read(32)
         steps = [struct.unpack(">5I",f.read(20)) for _ in range(count)]

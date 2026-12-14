@@ -47,7 +47,7 @@ private class LiteRunner(context:Context,private val type:Model,backend:Backend,
                 Model.ROAD -> "road.tflite"
                 Model.LAMP -> "lamp.tflite"
                 Model.TRAFFIC -> {
-                    val graph=context.assets.open("traffic.plan.gz").use {
+                    val graph=context.assets.open("traffic.rlp").use {
                         assembleTraffic(requireNotNull(weights),it)
                     }
                     File.createTempFile("roadlens-",".tflite",context.cacheDir).also {

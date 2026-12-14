@@ -36,5 +36,5 @@ google-services.json
 /app/src/main/assets/road.tflite
 /app/src/main/assets/lamp.onnx
 /app/src/main/assets/lamp.tflite
-/app/src/main/assets/traffic.plan.gz
+/app/src/main/assets/traffic.rlp
 tools/__pycache__/

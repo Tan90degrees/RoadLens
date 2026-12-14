@@ -45,7 +45,7 @@ dependencies {
 
 tasks.register('checkModel') {
     doLast {
-        ["lamp.tflite","traffic.plan.gz"].each { name ->
+        ["lamp.tflite","traffic.rlp"].each { name ->
             if (!file("src/main/assets/$name").isFile()) throw new GradleException("Run bash prepare-model.sh")
         }
         def lamp = file("src/main/assets/lamp.onnx")

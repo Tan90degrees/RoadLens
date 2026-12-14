@@ -197,7 +197,7 @@ def export(file, traffic):
         assert dest > 0 and arr.size == outer*channels*area*4
         steps.append(struct.pack(">5I", src,dest,outer,channels,area))
         arr.fill(0)
-    with gzip.open(ASSETS/"traffic.plan.gz","wb") as f:
+    with gzip.open(ASSETS/"traffic.rlp","wb") as f:
         f.write(struct.pack(">II",len(blob),len(steps))+expected+b"".join(steps)+blob)
 
 
