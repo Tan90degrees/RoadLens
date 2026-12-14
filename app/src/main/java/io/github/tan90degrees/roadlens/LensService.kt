@@ -20,8 +20,9 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.min
 
-data class Screen(val message:String="等待启动", val frame:Bitmap?=null, val reading:Reading?=null,val ratio:Float=0f,val captured:Long=0L)
-object Monitor {
+internal data class Screen(val message:String="等待启动", val frame:Bitmap?=null, val reading:Reading?=null,val ratio:Float=0f,val captured:Long=0L,
+    val roadScene:RoadScene?=null)
+internal object Monitor {
     val live=MutableStateFlow(false)
     val view=MutableStateFlow(Screen())
     // Only the UI thread touches these references. Release on composition disposal.
@@ -52,6 +53,7 @@ class LensService:LifecycleService() {
     @Volatile private var closed=false
     private var last=-1000L
     private var interval=80L
+    private val meter=AnalysisMeter()
 
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
         super.onStartCommand(intent,flags,startId)
@@ -85,7 +87,6 @@ class LensService:LifecycleService() {
                 if (!closed) try {
                     val provider=future.get()
                     camera=provider
-                    @Suppress("DEPRECATION")
                     val display=getSystemService(android.hardware.display.DisplayManager::class.java)
                         .getDisplay(android.view.Display.DEFAULT_DISPLAY)
                     val rotation=display?.rotation ?: Surface.ROTATION_0
@@ -94,6 +95,7 @@ class LensService:LifecycleService() {
                         .setScaleType(ViewPort.FILL_CENTER).build()
                     val preview=Preview.Builder().setTargetRotation(rotation).build()
                     Monitor.stream=preview
+                    @Suppress("DEPRECATION")
                     val analysis=ImageAnalysis.Builder().setTargetRotation(rotation).setTargetResolution(Size(1920,1080))
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
                     analysis.setAnalyzer(worker) { proxy ->
@@ -142,7 +144,9 @@ class LensService:LifecycleService() {
             Matrix().apply { postRotate(degrees.toFloat()) },true)
         try {
             val ratio=frame.width.toFloat()/frame.height
-            val reading=engine.read(frame,t)
+            val result=engine.read(frame,t)
+            val timing=meter.record(t,SystemClock.elapsedRealtime())
+            val reading=result.copy(engine=timing+"\n"+result.engine)
             interval=when {
                 heat>=PowerManager.THERMAL_STATUS_SEVERE -> 350L
                 reading.still==false -> 140L

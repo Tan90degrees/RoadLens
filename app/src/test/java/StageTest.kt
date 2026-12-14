@@ -62,4 +62,29 @@ class StageTest {
         assertEquals(box.x+1/160f,tracker.update(box,moved)!!.x,.00001f)
         assertNull(tracker.update(box,IntArray(a.size){0xffffff}))
     }
+
+    @Test fun delayedReviewIsBoundedAndCanOnlyVeto() {
+        var answer:Review?=null
+        val provider=object:SceneReviewer<String> {
+            override fun offer(frame:String,target:Target,primary:List<Lamp>) {}
+            override fun latest()=answer
+            override fun close() {}
+        }
+        val weak=d.copy(score=.6f)
+        val stage=SecondStage(Specialist<String> { _,_ -> listOf(weak) },provider)
+        assertEquals(weak,stage.read("a",target).single())
+        answer=Review(target.time,box,Way.LEFT,Hue.GREEN)
+        assertEquals(Way.OTHER,stage.read("b",target.copy(time=250)).single().way)
+        assertEquals(weak,stage.read("c",target.copy(time=320)).single())
+        answer=Review(320,box,Way.LEFT,Hue.GREEN)
+        assertEquals(weak,stage.read("d",target.copy(time=780)).single())
+        stage.close()
+    }
+    @Test fun meterReportsProcessingAndThroughputSeparately() {
+        val meter=AnalysisMeter()
+        repeat(4) { meter.record(1000L+100*it,1050L+100*it) }
+        val result=meter.record(1400L,1450L)
+        assertTrue(result.contains("10.0 FPS"))
+        assertTrue(result.contains("50 ms"))
+    }
 }

@@ -5,7 +5,6 @@ import hashlib
 import struct
 import sys
 import numpy as np
-import onnxruntime as ort
 from ai_edge_litert.interpreter import Interpreter
 from lite_models import ASSETS
 
@@ -34,6 +33,8 @@ def decode(raw):
     return np.concatenate([boxes,1/(1+np.exp(-raw[0,:,64:].T))])[None]
 
 if __name__=="__main__":
+    import onnxruntime as ort
+    ort.disable_telemetry_events()
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
     opts.log_severity_level = 3

@@ -30,6 +30,16 @@ class ModelTransferTest {
         assertFalse(files.partial.exists())
     }
 
+    @Test fun separateRoadWeightsAndCheckpoints() {
+        val road=ModelFiles(temp.root,data.size.toLong(),sha,Supercombo.NAME)
+        files.partial.writeBytes(data.copyOf(12))
+        road.install(data.inputStream())
+        assertEquals(Supercombo.model(temp.root),road.installed)
+        assertFalse(files.installed.exists())
+        assertEquals(12L,files.partial.length())
+        assertArrayEquals(data,road.installed.readBytes())
+    }
+
     @Test fun pauseAndResumeAfterProcessDeath() {
         var stop = false
         assertThrows(InterruptedTransfer::class.java) {

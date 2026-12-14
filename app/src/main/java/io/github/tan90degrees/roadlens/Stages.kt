@@ -78,12 +78,31 @@ internal fun confirmed(result:Lamp, target:Target, review:Review?):Lamp {
 
 internal class SecondStage<F>(private val expert:Specialist<F>,
                              private val reviewer:SceneReviewer<F>?=null):AutoCloseable {
+    // Only a requested, recent review of the same continuously observed ROI can veto.
+    private val pending=mutableListOf<Target>()
+    private var last=-1L
+    fun reset() { pending.clear() }
     fun read(frame:F,target:Target):List<Lamp> {
         val results=expert.read(frame,target)
-        val review=reviewer?.let {
-            if(results.isEmpty() || results.any { l->l.way==Way.OTHER || l.score<.65f })
-                it.offer(frame,target,results)
-            it.latest()
+        val review=reviewer?.let { provider ->
+            if(target.time<last || target.time-last>500) reset()
+            last=target.time
+            pending.removeAll { target.time-it.time !in 0L..450L }
+            val box=target.detection.box
+            if((results.isEmpty() || results.any { it.way==Way.OTHER || it.score<.65f }) &&
+                pending.size<3 && pending.none { it.detection.box.matches(box) }) {
+                pending.add(target)
+                provider.offer(frame,target,results)
+            }
+            provider.latest()?.let { reply ->
+                val request=pending.singleOrNull {
+                    it.time==reply.time && it.detection.box.matches(reply.box) && it.detection.box.matches(box)
+                }
+                if(request==null) null else {
+                    pending.remove(request)
+                    reply.copy(time=target.time)
+                }
+            }
         }
         return results.map { confirmed(it,target,review) }
     }
@@ -138,5 +157,24 @@ internal class RegionTracker {
         if(best>=origin*.75f) return box
         val next=box.copy(x=box.x+x.toFloat()/w,y=box.y+y.toFloat()/h)
         return next.takeIf { it.matches(box) }
+    }
+}
+
+// Count completed analyses, not PreviewView refreshes. Include image conversion and rotation.
+internal class AnalysisMeter {
+    private val times=ArrayDeque<Pair<Long,Long>>()
+    private var lastUpdate=-1L
+    private var summary="统计识别耗时中"
+    fun record(start:Long,end:Long):String {
+        times.addLast(end to (end-start))
+        if(times.size>40) times.removeFirst()
+        if(times.size>=5 && end-lastUpdate>=600) {
+            lastUpdate=end
+            val span=(end-times.first().first).coerceAtLeast(1)
+            val hz=(times.size-1)*1000f/span
+            val p95=times.map { it.second }.sorted()[ceil(.95*times.size).toInt()-1]
+            summary=java.lang.String.format(java.util.Locale.ROOT,"识别 %.1f FPS · 处理 P95 %d ms",hz,p95)
+        }
+        return summary
     }
 }

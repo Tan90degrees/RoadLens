@@ -26,6 +26,7 @@ internal class Vision(private val context: Context, way: Way, private val follow
     private val plan=SearchPlan()
     private val tracker=RegionTracker()
     private var nextLead=-1L
+    private var templateUsed=false
     private val small=Bitmap.createBitmap(LaneFit.W,LaneFit.H,Bitmap.Config.ARGB_8888)
     private val canvas=android.graphics.Canvas(small)
     private val scalePaint=android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
@@ -34,6 +35,7 @@ internal class Vision(private val context: Context, way: Way, private val follow
     private val decision=Decision(way)
     private val lead=Lead()
     private val motion=Motion()
+    private val calibration=RoadCalibration()
 
     private fun Bitmap.patch(r: Rect): Patch {
         val data=IntArray(r.width()*r.height())
@@ -66,6 +68,7 @@ internal class Vision(private val context: Context, way: Way, private val follow
             light.copy(box=housing.box,score=min(housing.score,light.score))
         }
         if(results.isNotEmpty()) return results
+        templateUsed=true
         val pixels=frame.patch(r)
         if(pixels.clipped()) return emptyList()
         val (hue,dir)=pixels.signal()
@@ -100,7 +103,7 @@ internal class Vision(private val context: Context, way: Way, private val follow
         val w=frame.width; val h=frame.height
         canvas.drawBitmap(frame,null,Rect(0,0,LaneFit.W,LaneFit.H),scalePaint)
         small.getPixels(rgb,0,LaneFit.W,0,0,LaneFit.W,LaneFit.H)
-        val lane=LaneFit.find(rgb)
+        val lane=calibration.observe(t,LaneFit.find(rgb))
         val still=motion.estimate(t,IntArray(320) { i ->
             val x=if(i%16<8) i%16+1 else i%16+24
             val c=rgb[(50+i/16*2)*90/100*160+x*4]
@@ -121,17 +124,22 @@ internal class Vision(private val context: Context, way: Way, private val follow
         }
         // Do not silently drop a competing signal if the scene exceeds the compute budget.
         val crowded=boxes.size>3
+        if(still!=true || boxes.isEmpty() || crowded) stage.reset()
+        templateUsed=false
         val lamps=if(crowded) listOf(Lamp(boxes.first().box,Hue.OFF,Way.OTHER,0f))
             else boxes.flatMap { housing ->
                 val target=Target(t,housing,housing.box.context(w,h),prior==null)
                 stage.read(frame,target).ifEmpty { listOf(Lamp(housing.box,Hue.OFF,Way.OTHER,0f)) }
             }
-        if(lamps.any { it.way==Way.OTHER || it.score<.45f }) plan.invalidate()
+        if(templateUsed || lamps.any { it.way==Way.OTHER || it.score<.45f }) plan.invalidate()
         val signal=decision.step(t,still,lamps,lane,strict)
-        val departed=if(follow && (t>=nextLead || nextLead-t>300)) {
+        val departed=if(follow && (still!=true || (strict && lane==null))) {
+            nextLead=-1L
+            lead.left(t,null,null)
+        } else if(follow && (t>=nextLead || nextLead-t>300)) {
             nextLead=t+220
             val car=detect(frame).filter { (b,c) ->
-                c.first!="traffic light" && abs(b.x-.5f)<.13f && b.w>.15f && b.y>.38f
+                c.first!="traffic light" && abs(b.x-(lane?.axis ?: .5f))<.13f && b.w>.15f && b.y>.38f
             }.singleOrNull()?.first
             lead.left(t,still,car)
         } else false

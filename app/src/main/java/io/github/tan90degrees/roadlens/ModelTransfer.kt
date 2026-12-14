@@ -14,6 +14,14 @@ internal object TrafficRules {
     fun model(dir: File) = File(dir, "traffic-v2.onnx")
 }
 
+internal object Supercombo {
+    const val SHA="d7f95f6bfa1c76567e186c806e75fc0ab900e3bd99f9514bdece99364ffaf8a8"
+    const val SIZE=47501059L
+    const val SOURCE="https://media.githubusercontent.com/media/commaai/openpilot/v0.9.4/selfdrive/modeld/models/supercombo.onnx"
+    const val NAME="supercombo-094"
+    fun model(dir:File)=File(dir,"$NAME.onnx")
+}
+
 internal class TransferError(message: String) : IOException(message)
 internal class InterruptedTransfer : IOException()
 
@@ -34,7 +42,7 @@ internal class ModelResponse(
     }
 }
 
-internal class GithubSource : ModelSource {
+internal class GithubSource(private val address:String=TrafficRules.SOURCE) : ModelSource {
     @Volatile private var connection: HttpURLConnection? = null
     @Volatile private var stopped = false
 
@@ -45,10 +53,10 @@ internal class GithubSource : ModelSource {
 
     private fun allowed(url: URL): Boolean =
         url.protocol == "https" && url.userInfo == null && url.port in listOf(-1,443) &&
-            url.host in setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
+            url.host in setOf("media.githubusercontent.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
 
     override fun open(offset: Long): ModelResponse {
-        var url = URL(TrafficRules.SOURCE)
+        var url = URL(address)
         repeat(5) {
             if (!allowed(url)) throw TransferError("下载地址异常，已停止连接")
             val c = url.openConnection() as HttpURLConnection
@@ -60,7 +68,7 @@ internal class GithubSource : ModelSource {
                 c.connectTimeout = 12000
                 c.readTimeout = 15000
                 c.setRequestProperty("Accept-Encoding", "identity")
-                c.setRequestProperty("User-Agent", "RoadLens-Android/0.3")
+                c.setRequestProperty("User-Agent", "RoadLens-Android/0.6")
                 if (offset > 0) c.setRequestProperty("Range", "bytes=$offset-")
                 when (val status = c.responseCode) {
                     301,302,303,307,308 -> {
@@ -89,11 +97,12 @@ internal class GithubSource : ModelSource {
 internal class ModelFiles(
     dir: File,
     val size: Long = TrafficRules.SIZE,
-    private val sha: String = TrafficRules.SHA
+    private val sha: String = TrafficRules.SHA,
+    name:String="traffic-v2"
 ) {
-    val installed = TrafficRules.model(dir)
-    val partial = File(dir, "traffic-v2.part")
-    val importing = File(dir, "traffic-v2.import")
+    val installed = File(dir,"$name.onnx")
+    val partial = File(dir, "$name.part")
+    val importing = File(dir, "$name.import")
 
     fun remove(file: File) {
         if (file.exists() && !file.delete()) throw TransferError("文件删除失败，请稍后重试")

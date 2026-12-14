@@ -55,7 +55,7 @@ internal class ModelManager(
             } catch (e: Exception) {
                 error = when {
                     e is TransferError -> e.message
-                    phase == Phase.IMPORTING -> "导入失败，请选择原版 detection-fp32.onnx"
+                    phase == Phase.IMPORTING -> "导入失败，请选择对应版本的原始 ONNX 文件"
                     e.message?.contains("ENOSPC") == true -> "存储空间不足，请清理后继续"
                     else -> "下载中断，请检查网络后重试，或选择本地导入"
                 }

@@ -56,6 +56,8 @@ class MainActivity:ComponentActivity() {
         var replay by remember { mutableStateOf<Job?>(null) }
         val manager=(application as RoadLensApp).models
         val model by manager.state.collectAsState()
+        val roads by (application as RoadLensApp).roads.state.collectAsState()
+        var fov by remember { mutableIntStateOf(prefs.getInt("fov",75)) }
         var managing by rememberSaveable { mutableStateOf(false) }
         var options by remember { mutableStateOf(false) }
         var testing by remember { mutableStateOf(false) }
@@ -73,6 +75,14 @@ class MainActivity:ComponentActivity() {
                 try { play(uri,way,lead) }
                 catch(e:CancellationException) { Monitor.view.value=Screen("回放已停止"); throw e }
                 catch(e:Exception) { Monitor.view.value=Screen("回放失败 · "+e.message) }
+                finally { replay=null }
+            }
+        }
+        val roadVideo=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if(uri!=null && !busy && roads.idle && roads.enabled) replay=scope.launch {
+                try { replayRoad(uri,fov) }
+                catch(e:CancellationException) { Monitor.view.value=Screen("道路回放已停止"); throw e }
+                catch(e:Exception) { Monitor.view.value=Screen("道路回放失败 · "+e.message) }
                 finally { replay=null }
             }
         }
@@ -123,11 +133,17 @@ class MainActivity:ComponentActivity() {
             Text("灯组定位 → 原图裁剪 → 灯泡复核",color=muted,fontSize=13.sp)
             Preview(screen,active)
             Text(screen.message,fontSize=20.sp)
+            screen.roadScene?.let { scene ->
+                Text("近侧车道线  左 ${(scene.left*100).toInt()}%   右 ${(scene.right*100).toInt()}%"+
+                     "    前车 ${(scene.lead*100).toInt()}%",color=mint)
+                Text((if(scene.calibrated) "消失点已稳定" else "使用假定视角")+
+                     " · 青色为车道线，黄色为道路边界 · 仅供回放分析",fontSize=13.sp,color=muted)
+            }
             val r=screen.reading
-            Text(if(r==null) "固定手机，确保前方灯组清晰可见" else
+            if(screen.roadScene==null) Text(if(r==null) "固定手机，确保前方灯组清晰可见" else
                 "分析 ${r.ms} ms    ·    ${r.lamps.size} 个候选灯组    ·    "+
                     when(r.still) { true->"画面稳定"; false->"画面移动"; null->"状态未知" },color=muted)
-            if(r!=null) Text(r.engine+"  ·  "+(if(r.lane!=null) "双侧车道线" else "车道未知"),color=mint,fontSize=13.sp)
+            if(r!=null) Text(r.engine+"  ·  "+(if(r.lane!=null) "车道中心已稳定" else "车道未知"),color=mint,fontSize=13.sp)
             r?.lamps?.take(4)?.forEach {
                 Text("${it.way.label}  ${it.hue.label}    "+(if(it.score<=0f) "未确认" else "检测 ${(it.score*100).toInt()}%")+
                     (it.seconds?.let { n->"    试读 $n 秒" } ?: ""),color=it.hue.tint())
@@ -177,7 +193,43 @@ class MainActivity:ComponentActivity() {
             if(!busy) OutlinedButton({ video.launch(arrayOf("video/*")) },Modifier.fillMaxWidth()) {
                 Text("选择本地视频回放")
             }
+            if(roads.enabled && !busy) {
+                HorizontalDivider()
+                Text("openpilot · 道路回放实验",color=mint)
+                Text("视频水平视场角约 $fov° · 请使用横屏前向视频。每 50 ms 抽样，处理可能慢于原视频，无声音提醒。",fontSize=13.sp,color=muted)
+                Slider(value=fov.toFloat(),onValueChange={ fov=it.toInt() },valueRange=45f..100f,
+                    onValueChangeFinished={ prefs.edit().putInt("fov",fov).apply() })
+                OutlinedButton({ roadVideo.launch(arrayOf("video/*")) },Modifier.fillMaxWidth(),enabled=roads.idle) {
+                    Text("选择道路视频 · Supercombo")
+                }
+            } else if(!busy) Text("在模型管理中下载 openpilot Supercombo 可开启道路回放实验。",fontSize=13.sp,color=muted)
             Text("实验版本，仅供驻车测试。可能误认行人灯或其他车道信号，请以现场交通指示为准。",color=muted,fontSize=13.sp)
+        }
+    }
+
+    private suspend fun replayRoad(uri:Uri,fov:Int)=withContext(Dispatchers.IO) {
+        Monitor.view.value=Screen("正在载入 Supercombo")
+        MediaMetadataRetriever().use { media ->
+            media.setDataSource(this@MainActivity,uri)
+            val duration=media.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: error("视频时长未知")
+            var count=0
+            ComboSession(Supercombo.model(filesDir),fov).use { engine ->
+                for(t in 0L until duration step 50L) {
+                    ensureActive()
+                    val frame=media.getScaledFrameAtTime(t*1000,MediaMetadataRetriever.OPTION_CLOSEST,1280,720) ?: continue
+                    try {
+                        require(frame.width>frame.height) { "请使用横屏前向道路视频" }
+                        val start=android.os.SystemClock.elapsedRealtime()
+                        val scene=engine.read(frame,t)
+                        ensureActive()
+                        val ms=android.os.SystemClock.elapsedRealtime()-start
+                        count++
+                        Monitor.view.value=Screen("道路回放 · ${t/1000}s / ${duration/1000}s · $ms ms",thumbnail(frame),roadScene=scene)
+                    } finally { frame.recycle() }
+                }
+            }
+            check(count>0) { "未能读取视频帧" }
+            Monitor.view.value=Monitor.view.value.copy(message="道路回放完成 · $count 帧")
         }
     }
 
@@ -217,8 +269,9 @@ class MainActivity:ComponentActivity() {
                 }
             }
             DisposableEffect(view) {
-                Monitor.surface=view.surfaceProvider
-                onDispose { if(Monitor.surface===view.surfaceProvider) Monitor.surface=null }
+                val provider=view.surfaceProvider
+                Monitor.surface=provider
+                onDispose { if(Monitor.surface===provider) Monitor.surface=null }
             }
             AndroidView(factory={view},modifier=Modifier.fillMaxSize())
             val fresh by produceState(false,s.captured) {
@@ -239,6 +292,13 @@ class MainActivity:ComponentActivity() {
 
 @Composable private fun Overlay(s:Screen) {
     Canvas(Modifier.fillMaxSize()) {
+        s.roadScene?.lines?.forEachIndexed { i,points ->
+            for(k in 1 until points.size) {
+                val p=points[k-1]; val q=points[k]
+                drawLine(if(i<2) mint else Color(0xffffcb55),Offset(p.x*size.width,p.y*size.height),
+                    Offset(q.x*size.width,q.y*size.height),2.dp.toPx())
+            }
+        }
         s.reading?.lane?.let { lane ->
             fun edge(bottom:Float,top:Float)=drawLine(mint,
                 Offset(bottom*size.width,82f/90*size.height),

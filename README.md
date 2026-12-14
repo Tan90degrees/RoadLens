@@ -16,11 +16,20 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 也可从 Actions 的 Android 工作流下载 RoadLens-debug。模型文件不进入版本库，构建前会检查 SHA-256。使用 Google [EfficientDet-Lite0 FP32](https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite)，再分发模型前请核实第三方许可。仓库 Apache-2.0 许可适用于自有代码。
 
+## 0.6 道路感知实验
+
+- 实时识别采用本地车道线拟合。连续五次双侧观测一致以后，用最近最多十二帧的消失点中位数约束候选灯的横向位置，并辅助筛选前车。车道线丢失、视角突变或跨帧超过 500 ms 时重置。这只估计相机朝向，不能恢复真实相机内参。需要缺线静默时请开启「无可靠车道线时静默」。
+- 在「模型管理」中下载或导入 [openpilot v0.9.4 Supercombo](https://media.githubusercontent.com/media/commaai/openpilot/v0.9.4/selfdrive/modeld/models/supercombo.onnx)，共 47,501,059 字节。与 TrafficRules 分别校验、暂停、续传、启停和删除。只支持固定 SHA-256 的原版模型，应用不随包分发。使用前请核对上游许可。
+- 启用后，在首页底部设置视频水平视场角，点击「选择道路视频 · Supercombo」。建议选用水平固定的横屏道路视频。青色线为近侧车道线，黄色线为道路边界。前车数字是模型输出的存在概率，未经实车校准。正常回放或相机不会加载该模型。
+- 该实验通过 ONNX Runtime CPU 每 50 ms 视频时间抽取最近一帧，使用单视频模拟两路视场、两帧 YUV 输入和 99 组历史特征。若视频帧率低，抽到的画面可能重复。初始或重新标定后的历史不足，画面会有暂态误差。车辆意图、导航输入置零。假定默认水平视场角 75°、相机高度 1.22 米，不矫正滚转和镜头畸变。与原车设备的真实多相机标定有差异。曲线仅作投影诊断，处理速度可能慢于视频播放。没有车辆控制、声音提醒或向实时灯态决策传递结果。
+- 对照上游 [模型布局](https://github.com/commaai/openpilot/blob/v0.9.4/selfdrive/modeld/models/driving.h)、[帧与特征历史](https://github.com/commaai/openpilot/blob/v0.9.4/selfdrive/modeld/models/driving.cc)、[YUV 打包](https://github.com/commaai/openpilot/blob/v0.9.4/selfdrive/modeld/transforms/loadyuv.cl) 和 [视场投影](https://github.com/commaai/openpilot/blob/v0.9.4/common/transformations/model.py)。单元测试覆盖帧顺序、历史偏移、近侧线概率、前车分支和标定重置。
+- 实时相机在最近 40 次完成的分析上显示识别 FPS 与处理时延 P95，包含帧转换和旋转，不含传感器曝光、等待分析与渲染。预览由 CameraX 单独刷新，显示的 FPS 只计分析帧。结果超过 500 ms 不再叠框或发声。
+
 ## 0.5 方案 A
 
 原生 CameraX 预览独立于识别。相机和视频将原图等比例绘制到可复用的模型输入缓冲，排除填充区。内置 EfficientDet 或外置 TrafficRules 定位后，Autoware 从当帧原图复核灯泡，按原框过滤邻灯。外置方向或颜色冲突时静默。二阶段未检出时，模板只有得到当帧外置模型一致支持才能进入提醒判断。
 
-静止时在小图上做局部块匹配，最多复用 260 ms 的位置，丢失、移动、低分或超时会重新扫描。每次重新读色。Stages.kt 中的 Specialist 可替换二阶段，SceneReviewer 可异步提交复核结果。异步实现要自行复制图像，不能保留相机帧。只有同一目标、同一时间的冲突能否决结果，复核不能发起提醒。未打包多模态模型。
+静止时在小图上做局部块匹配，最多复用 260 ms 的位置，丢失、移动、低分或超时会重新扫描。每次重新读色。Stages.kt 中的 Specialist 可替换二阶段，SceneReviewer 可异步提交复核结果。异步实现要自行复制图像，不能保留相机帧。0.6 的异步复核最多保留三个待处理目标，只有与原始请求时间、位置相符且未超过 450 ms 的冲突才能否决当前目标，复核不能发起提醒。未打包多模态模型。
 
 ## 加速与诊断
 
@@ -70,7 +79,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | 环节 | 实现与局限 |
 |---|---|
 | 检测 | 先扫上方 73% 区域，静止且无明显大灯时左右交替复检一个分区。重叠候选冲突保留未知，超过三个候选时暂停判断。分区检测增加计算量，低性能设备可关闭。 |
-| 车道 | 在 160×90 图上拟合两侧亮色线条，画出推测边界并按消失点横向距离排除偏离灯组。不能推断车道的法定行驶方向。弯道、停止线、路口无标线及摄像头偏置时可能失效。严格开关只影响灯色提醒。 |
+| 车道 | 在 160×90 图上拟合两侧亮色线条，画出推测边界并按消失点横向距离排除偏离灯组。不能推断车道的法定行驶方向。弯道、停止线、路口无标线及摄像头偏置时可能失效。严格开关同时约束灯色和前车提醒。 |
 | 方向 | 按预选灯型匹配。即使车道线可见，同方向多组信号也会静默。不能在多个路口间自动选出所属信号灯。 |
 | 静止 | 比较画面两侧亮度与参考帧，不读取车速。慢行、旁车和曝光突变可能误判。 |
 | 决策 | 静止 2 s，红灯稳定 1 s，绿灯至少 3 帧且持续 600 ms。单一已锁定灯框仅暗一帧且 220 ms 内恢复时保留红灯锁定，重新累计绿灯证据。相邻帧间隔超过 500 ms、目标丢失或同向冲突时撤销锁定。提醒后至少持续移动 1.5 s 才重置。 |
@@ -99,7 +108,7 @@ JVM 测试覆盖合成像素与时序输入，不代表实拍识别率。真机�
 安装 Python 的 numpy、onnxruntime 和 opencv-python-headless。运行 prepare-model.sh 后，在权重许可允许的前提下，使用作者 [示例拼图](https://github.com/LIU42/TrafficRules/blob/9c9a8ad3585798615c1a116b1962e0e8acf9925d/assets/screenshots.jpg) 原文件运行以下命令。
 
 ```bash
-python tools/smoke.py /path/to/detection-fp32.onnx /path/to/screenshots.jpg
+python tools/smoke_lite.py /path/to/detection-fp32.onnx /path/to/screenshots.jpg
 ```
 
-桌面 CPU 检查得到了 7 个候选裁剪，Comlops 对这些扩展裁剪的最高 objectness 为 0.329，均低于 0.42 阈值。检查使用作者已标注的拼图，输入与应用的完整灯组框不同，仅验证张量和推理调用。不要据此估算准确率。
+示例拼图含四个带框、带彩色标记的 640×480 图块。LiteRT 冒烟测试对上方 73% 画面定位，再从原图按长边三倍取方形区域，检查二阶段输出形状和数值。在本次桌面 CPU 运行中有 5 个候选裁剪，3 个超过二阶段初筛阈值。这不是最终确认数，未包含位置、颜色、冲突、连续帧验证，不能用于推算实拍准确率。tools/smoke.py 则单独检查原版 ONNX 的全帧输入。
