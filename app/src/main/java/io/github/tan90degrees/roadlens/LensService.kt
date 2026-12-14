@@ -9,6 +9,8 @@ import android.media.*
 import android.os.*
 import android.speech.tts.TextToSpeech
 import android.util.Size
+import android.util.Rational
+import android.view.Surface
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
@@ -18,11 +20,19 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.min
 
-data class Screen(val message:String="等待启动", val frame:Bitmap?=null, val reading:Reading?=null)
+data class Screen(val message:String="等待启动", val frame:Bitmap?=null, val reading:Reading?=null,val ratio:Float=0f,val captured:Long=0L)
 object Monitor {
     val live=MutableStateFlow(false)
     val view=MutableStateFlow(Screen())
-    @Volatile var visible=false
+    // Only the UI thread touches these references. Release on composition disposal.
+    var surface:Preview.SurfaceProvider?=null
+        set(value) { field=value; stream?.setSurfaceProvider(value) }
+    var stream:Preview?=null
+        set(value) {
+            field?.setSurfaceProvider(null)
+            field=value
+            value?.setSurfaceProvider(surface)
+        }
 }
 
 fun thumbnail(b:Bitmap):Bitmap {
@@ -41,7 +51,7 @@ class LensService:LifecycleService() {
     private var tone:ToneGenerator?=null
     @Volatile private var closed=false
     private var last=-1000L
-    private var interval=125L
+    private var interval=80L
 
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
         super.onStartCommand(intent,flags,startId)
@@ -76,14 +86,23 @@ class LensService:LifecycleService() {
                     val provider=future.get()
                     camera=provider
                     @Suppress("DEPRECATION")
-                    val analysis=ImageAnalysis.Builder().setTargetResolution(Size(1920,1080))
+                    val display=getSystemService(android.hardware.display.DisplayManager::class.java)
+                        .getDisplay(android.view.Display.DEFAULT_DISPLAY)
+                    val rotation=display?.rotation ?: Surface.ROTATION_0
+                    val portrait=resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_PORTRAIT
+                    val viewport=ViewPort.Builder(if(portrait) Rational(9,16) else Rational(16,9),rotation)
+                        .setScaleType(ViewPort.FILL_CENTER).build()
+                    val preview=Preview.Builder().setTargetRotation(rotation).build()
+                    Monitor.stream=preview
+                    val analysis=ImageAnalysis.Builder().setTargetRotation(rotation).setTargetResolution(Size(1920,1080))
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
                     analysis.setAnalyzer(worker) { proxy ->
                         try {
                             if(!closed) analyze(proxy,way,follow)
                         } catch(e:Exception) { fail(e) } finally { proxy.close() }
                     }
-                    val cam=provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,analysis)
+                    val group=UseCaseGroup.Builder().setViewPort(viewport).addUseCase(preview).addUseCase(analysis).build()
+                    val cam=provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,group)
                     val exposure=cam.cameraInfo.exposureState
                     if(getSharedPreferences("lens",MODE_PRIVATE).getBoolean("night",false) &&
                         exposure.isExposureCompensationSupported && exposure.exposureCompensationRange.lower<0) {
@@ -118,19 +137,20 @@ class LensService:LifecycleService() {
         val engine=vision ?: Vision(this,way,follow).also { vision=it }
         val raw=proxy.toBitmap()
         val degrees=proxy.imageInfo.rotationDegrees
-        val frame=if(degrees==0) raw else Bitmap.createBitmap(raw,0,0,raw.width,raw.height,
+        val area=proxy.cropRect
+        val frame=Bitmap.createBitmap(raw,area.left,area.top,area.width(),area.height(),
             Matrix().apply { postRotate(degrees.toFloat()) },true)
         try {
-            val preview=if(Monitor.visible) thumbnail(frame) else null
+            val ratio=frame.width.toFloat()/frame.height
             val reading=engine.read(frame,t)
             interval=when {
                 heat>=PowerManager.THERMAL_STATUS_SEVERE -> 350L
-                reading.still==false -> 250L
-                else -> 100L
+                reading.still==false -> 140L
+                else -> 65L
             }
             main.post {
                 if(!closed) {
-                    Monitor.view.value=Screen(way.label+" · "+reading.result.status,preview,reading)
+                    Monitor.view.value=Screen(way.label+" · "+reading.result.status,null,reading,ratio,t)
                     reading.result.cue?.takeIf { SystemClock.elapsedRealtime()-t<500 }?.let {
                         if(!spoken || tts?.speak(it,TextToSpeech.QUEUE_FLUSH,null,"cue")!=TextToSpeech.SUCCESS)
                             tone?.startTone(if(it.startsWith("前车")) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_BEEP2,400)
@@ -142,6 +162,7 @@ class LensService:LifecycleService() {
 
     override fun onDestroy() {
         closed=true
+        Monitor.stream=null
         camera?.unbindAll()
         worker.execute { vision?.close() }
         worker.shutdown()

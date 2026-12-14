@@ -8,7 +8,8 @@ import kotlin.math.*
 data class Reading(val lamps:List<Lamp>, val result:Result, val ms:Long, val still:Boolean?,
     val lane:Lane?,val engine:String)
 
-class Vision(private val context: Context, way: Way, private val follow: Boolean) : AutoCloseable {
+internal class Vision(private val context: Context, way: Way, private val follow: Boolean,
+    specialist:Specialist<Bitmap>?=null, reviewer:SceneReviewer<Bitmap>?=null) : AutoCloseable {
     private val prefs=context.getSharedPreferences("lens",Context.MODE_PRIVATE)
     private val useDriver=prefs.getBoolean("npu",false)
     private val strict=prefs.getBoolean("strict",false)
@@ -19,7 +20,16 @@ class Vision(private val context: Context, way: Way, private val follow: Boolean
             ?.takeIf { it.size.toLong()==TrafficRules.SIZE }
     } else null
     private val custom=weights!=null
-    private val network=Network(context,if(custom) Model.TRAFFIC else Model.LAMP,gpu,useDriver,weights)
+    private val traffic=if(custom) Network(context,Model.TRAFFIC,gpu,useDriver,weights) else null
+    private val bulbs=Network(context,Model.LAMP,gpu,useDriver)
+    private val stage=SecondStage(specialist ?: Specialist(::recognize), reviewer)
+    private val plan=SearchPlan()
+    private val tracker=RegionTracker()
+    private var nextLead=-1L
+    private val small=Bitmap.createBitmap(LaneFit.W,LaneFit.H,Bitmap.Config.ARGB_8888)
+    private val canvas=android.graphics.Canvas(small)
+    private val scalePaint=android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+    private val rgb=IntArray(LaneFit.W*LaneFit.H)
     private val road=if(!custom || follow) Network(context,Model.ROAD,gpu,useDriver) else null
     private val decision=Decision(way)
     private val lead=Lead()
@@ -35,8 +45,6 @@ class Vision(private val context: Context, way: Way, private val follow: Boolean
             ceil((x+this.w/2)*w).toInt(),ceil((y+this.h/2)*h).toInt())
         return r.takeIf { it.intersect(0,0,w,h) && it.width()>=4 && it.height()>=4 }
     }
-    private fun Box.map(b:Box)=Box(x-w/2+b.x*w,y-h/2+b.y*h,w*b.w,h*b.h)
-    private fun Bitmap.crop(r:Rect)=Bitmap.createBitmap(this,r.left,r.top,r.width(),r.height())
     private fun validate(frame:Bitmap,lamp:Lamp):Lamp {
         val r=lamp.box.rect(frame.width,frame.height) ?: return lamp.copy(way=Way.OTHER)
         val pixels=frame.patch(r)
@@ -47,75 +55,97 @@ class Vision(private val context: Context, way: Way, private val follow: Boolean
         return lamp.copy(seconds=if(strip.isEmpty) null else frame.patch(strip).countdown(hue))
     }
 
-    private fun recognize(frame:Bitmap,housing:Lamp):List<Lamp> {
-        val r=housing.box.rect(frame.width,frame.height) ?: return listOf(housing)
-        val pixels=frame.patch(r)
-        if(pixels.clipped()) return listOf(housing.copy(score=0f))
-        val crop=frame.crop(r)
-        val bulbs=try { Decode.bulbs(network.read(crop).single()) } finally { if(crop!==frame) crop.recycle() }
-        if(bulbs.isEmpty()) {
-            val (hue,dir)=pixels.signal()
-            return listOf(housing.copy(hue=hue,way=dir))
+    private fun recognize(frame:Bitmap,target:Target):List<Lamp> {
+        val housing=target.detection
+        val r=housing.box.rect(frame.width,frame.height) ?: return emptyList()
+        val win=bulbs.window(frame,target.crop)
+        val results=Decode.bulbs(bulbs.read(frame,win).single()).mapNotNull { bulb ->
+            val b=win.unproject(bulb.box) ?: return@mapNotNull null
+            if(!housing.box.containsCenter(b)) return@mapNotNull null
+            val light=validate(frame,bulb.copy(box=b))
+            light.copy(box=housing.box,score=min(housing.score,light.score))
         }
-        // Same enclosure may contain different directions. Track the enclosure across color changes.
-        return bulbs.map {
-            val light=validate(frame,it.copy(box=housing.box.map(it.box)))
-            light.copy(box=housing.box,score=min(housing.score,it.score))
+        if(results.isNotEmpty()) return results
+        val pixels=frame.patch(r)
+        if(pixels.clipped()) return emptyList()
+        val (hue,dir)=pixels.signal()
+        // A template-only guess is diagnostic. A fresh TrafficRules label can corroborate it.
+        val supported=custom && target.fresh && hue==housing.hue && dir==housing.way
+        return listOf(housing.copy(hue=hue,way=dir,score=if(supported) housing.score else 0f))
+    }
+
+    private fun detect(frame:Bitmap,area:Box=fullImage):List<Pair<Box,Pair<String,Float>>> {
+        val detector=requireNotNull(road)
+        val win=detector.window(frame,area)
+        return Heads.road(detector.read(frame,win)).mapNotNull { (b,cat) ->
+            win.unproject(b)?.let { it to cat }
         }
     }
 
-    private fun detect(b:Bitmap) = Heads.road(requireNotNull(road).read(b))
+    private fun scan(frame:Bitmap,area:Box):List<Lamp> {
+        val detector=traffic
+        if(detector!=null) {
+            val win=detector.window(frame,area)
+            return Decode.traffic(detector.read(frame,win).single()).mapNotNull { lamp ->
+                win.unproject(lamp.box)?.let { lamp.copy(box=it) }
+            }
+        }
+        return detect(frame,area).mapNotNull { (b,cat) ->
+            if(cat.first=="traffic light") Lamp(b,Hue.OFF,Way.OTHER,cat.second) else null
+        }
+    }
 
     fun read(frame: Bitmap, t: Long): Reading {
         val start=System.nanoTime()
         val w=frame.width; val h=frame.height
-        val small=Bitmap.createScaledBitmap(frame,LaneFit.W,LaneFit.H,true)
-        val rgb=IntArray(LaneFit.W*LaneFit.H)
+        canvas.drawBitmap(frame,null,Rect(0,0,LaneFit.W,LaneFit.H),scalePaint)
         small.getPixels(rgb,0,LaneFit.W,0,0,LaneFit.W,LaneFit.H)
-        if(small!==frame) small.recycle()
         val lane=LaneFit.find(rgb)
         val still=motion.estimate(t,IntArray(320) { i ->
             val x=if(i%16<8) i%16+1 else i%16+24
             val c=rgb[(50+i/16*2)*90/100*160+x*4]
             ((c shr 16 and 255)+2*(c shr 8 and 255)+(c and 255))/4
         })
-        val candidates=mutableListOf<Lamp>()
-        fun scan(tile:Box) {
-            val r=tile.rect(w,h) ?: return
-            val b=frame.crop(r)
-            try {
-                if(custom) {
-                    Decode.traffic(network.read(b).single()).forEach { candidates.add(it.copy(box=tile.map(it.box))) }
-                } else {
-                    for((local,cat) in detect(b)) if(cat.first=="traffic light")
-                        candidates.add(Lamp(tile.map(local),Hue.OFF,Way.OTHER,cat.second))
-                }
-            } finally { if(b!==frame) b.recycle() }
+        val prior=plan.reuse(t,still)?.let { tracks ->
+            tracks.mapNotNull { lamp -> tracker.update(lamp.box,rgb)?.let { lamp.copy(box=it) } }
+                .takeIf { it.size==tracks.size }
         }
-        scan(Box(.5f,.365f,1f,.73f))
-        if(zoom && still==true && candidates.none { it.score>=.6f && it.box.h>.07f }) {
-            scan(Box(.30f,.35f,.60f,.50f))
-            scan(Box(.70f,.35f,.60f,.50f))
+        var scans=0
+        val boxes=prior ?: run {
+            val candidates=scan(frame,Box(.5f,.365f,1f,.73f)).toMutableList()
+            scans++
+            if(zoom && still==true && candidates.none { it.score>=.6f && it.box.h>.07f }) {
+                plan.zoom(t)?.let { candidates+=scan(frame,it); scans++ }
+            }
+            mergeLights(candidates).also { plan.scanned(t,it); tracker.remember(rgb) }
         }
-        val boxes=mergeLights(candidates)
-        val lamps=when {
-            boxes.size>6 -> listOf(boxes.first().copy(way=Way.OTHER,score=0f))
-            custom -> boxes.map { validate(frame,it) }
-            else -> boxes.flatMap { recognize(frame,it) }
-        }
+        // Do not silently drop a competing signal if the scene exceeds the compute budget.
+        val crowded=boxes.size>3
+        val lamps=if(crowded) listOf(Lamp(boxes.first().box,Hue.OFF,Way.OTHER,0f))
+            else boxes.flatMap { housing ->
+                val target=Target(t,housing,housing.box.context(w,h),prior==null)
+                stage.read(frame,target).ifEmpty { listOf(Lamp(housing.box,Hue.OFF,Way.OTHER,0f)) }
+            }
+        if(lamps.any { it.way==Way.OTHER || it.score<.45f }) plan.invalidate()
         val signal=decision.step(t,still,lamps,lane,strict)
-        val departed=if(follow) {
+        val departed=if(follow && (t>=nextLead || nextLead-t>300)) {
+            nextLead=t+220
             val car=detect(frame).filter { (b,c) ->
                 c.first!="traffic light" && abs(b.x-.5f)<.13f && b.w>.15f && b.y>.38f
             }.singleOrNull()?.first
             lead.left(t,still,car)
         } else false
-        val result=if (departed && signal.cue==null) Result("前车位置变化","前车移动，请注意观察") else signal
+        val result=if(crowded) Result("灯组过多，暂停确认") else if (departed && signal.cue==null) Result("前车位置变化","前车移动，请注意观察") else signal
         return Reading(lamps,result,(System.nanoTime()-start)/1000000,still,lane,
-            listOfNotNull(road?.report,network.report).joinToString("\n"))
+            "方案 A · "+(if(prior!=null) "复用位置" else "定位 $scans 次")+
+                " · 复核 "+(if(crowded) 0 else boxes.size)+" 组\n"+
+                listOfNotNull(road?.report,traffic?.report,bulbs.report).joinToString("\n"))
     }
     override fun close() {
         road?.close()
-        network.close()
+        traffic?.close()
+        stage.close()
+        bulbs.close()
+        small.recycle()
     }
 }

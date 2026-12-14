@@ -1,6 +1,8 @@
 package io.github.tan90degrees.roadlens
 
 import android.Manifest
+import androidx.camera.view.PreviewView
+import androidx.compose.ui.viewinterop.AndroidView
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaMetadataRetriever
@@ -34,8 +36,6 @@ private fun Hue.tint()=when(this) {
 }
 
 class MainActivity:ComponentActivity() {
-    override fun onStart() { super.onStart(); Monitor.visible=true }
-    override fun onStop() { Monitor.visible=false; super.onStop() }
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -120,7 +120,8 @@ class MainActivity:ComponentActivity() {
                     if(!testing) TextButton({ diagnostics="" }) { Text("收起") }
                 }
             }
-            Preview(screen)
+            Text("灯组定位 → 原图裁剪 → 灯泡复核",color=muted,fontSize=13.sp)
+            Preview(screen,active)
             Text(screen.message,fontSize=20.sp)
             val r=screen.reading
             Text(if(r==null) "固定手机，确保前方灯组清晰可见" else
@@ -128,7 +129,7 @@ class MainActivity:ComponentActivity() {
                     when(r.still) { true->"画面稳定"; false->"画面移动"; null->"状态未知" },color=muted)
             if(r!=null) Text(r.engine+"  ·  "+(if(r.lane!=null) "双侧车道线" else "车道未知"),color=mint,fontSize=13.sp)
             r?.lamps?.take(4)?.forEach {
-                Text("${it.way.label}  ${it.hue.label}    检测 ${(it.score*100).toInt()}%"+
+                Text("${it.way.label}  ${it.hue.label}    "+(if(it.score<=0f) "未确认" else "检测 ${(it.score*100).toInt()}%")+
                     (it.seconds?.let { n->"    试读 $n 秒" } ?: ""),color=it.hue.tint())
             }
             HorizontalDivider()
@@ -157,12 +158,13 @@ class MainActivity:ComponentActivity() {
                         Switch(enabled,{ enabled=it; prefs.edit().putBoolean(key,it).apply() },enabled=!busy)
                     }
                 }
-                setting("zoom","远灯分区复检",true)
+                setting("zoom","远灯左右交替复检",true)
                 setting("strict","无可靠车道线时静默")
                 setting("night","夜间降低曝光 · 相机支持时")
                 setting("gpu","GPU · 内置及外置模型")
                 setting("npu","NPU · 优先尝试芯片加速")
-                Text("同时开启时优先 NPU，再尝试 GPU。委托成功仍可能有部分算子在 CPU 执行。",fontSize=13.sp,color=muted)
+                setting("measured","按自检耗时选择后端")
+                Text("自检预热后测 3 次，选已开启的后端与 CPU 中用时较短者。未自检时优先 NPU，再尝试 GPU。部分算子可能在 CPU 执行。",fontSize=13.sp,color=muted)
             }
             Button(enabled=!testing,onClick={
                 when {
@@ -202,28 +204,52 @@ class MainActivity:ComponentActivity() {
     }
 }
 
-@Composable private fun Preview(s:Screen) {
+@Composable private fun Preview(s:Screen,live:Boolean) {
     Box(Modifier.fillMaxWidth().height(240.dp).clip(RoundedCornerShape(22.dp)).background(panel),
         contentAlignment=Alignment.Center) {
         val frame=s.frame
-        if(frame==null) Text("等待画面",color=muted) else {
-            Box(Modifier.aspectRatio(frame.width.toFloat()/frame.height)) {
-                Image(frame.asImageBitmap(),null,Modifier.fillMaxSize())
-                Canvas(Modifier.fillMaxSize()) {
-                    s.reading?.lane?.let { lane ->
-                        fun edge(bottom:Float,top:Float)=drawLine(mint,
-                            Offset(bottom*size.width,82f/90*size.height),
-                            Offset(top*size.width,51f/90*size.height),2.dp.toPx())
-                        edge(lane.lx,lane.topL)
-                        edge(lane.rx,lane.topR)
-                    }
-                    s.reading?.lamps?.forEach {
-                        val b=it.box
-                        drawRect(it.hue.tint(),Offset((b.x-b.w/2)*size.width,(b.y-b.h/2)*size.height),
-                            Size(b.w*size.width,b.h*size.height),style=Stroke(2.dp.toPx()))
-                    }
+        if(live) {
+            val context=androidx.compose.ui.platform.LocalContext.current
+            val view=remember(context) {
+                PreviewView(context).apply {
+                    implementationMode=PreviewView.ImplementationMode.COMPATIBLE
+                    scaleType=PreviewView.ScaleType.FIT_CENTER
                 }
             }
+            DisposableEffect(view) {
+                Monitor.surface=view.surfaceProvider
+                onDispose { if(Monitor.surface===view.surfaceProvider) Monitor.surface=null }
+            }
+            AndroidView(factory={view},modifier=Modifier.fillMaxSize())
+            val fresh by produceState(false,s.captured) {
+                val remaining=s.captured+500-android.os.SystemClock.elapsedRealtime()
+                value=remaining>0
+                if(remaining>0) delay(remaining)
+                value=false
+            }
+            if(fresh && s.ratio>0) Box(Modifier.aspectRatio(s.ratio)) { Overlay(s) }
+        } else if(frame==null) Text("等待画面",color=muted) else {
+            Box(Modifier.aspectRatio(frame.width.toFloat()/frame.height)) {
+                Image(frame.asImageBitmap(),null,Modifier.fillMaxSize())
+                Overlay(s)
+            }
+        }
+    }
+}
+
+@Composable private fun Overlay(s:Screen) {
+    Canvas(Modifier.fillMaxSize()) {
+        s.reading?.lane?.let { lane ->
+            fun edge(bottom:Float,top:Float)=drawLine(mint,
+                Offset(bottom*size.width,82f/90*size.height),
+                Offset(top*size.width,51f/90*size.height),2.dp.toPx())
+            edge(lane.lx,lane.topL)
+            edge(lane.rx,lane.topR)
+        }
+        s.reading?.lamps?.forEach {
+            val b=it.box
+            drawRect(it.hue.tint(),Offset((b.x-b.w/2)*size.width,(b.y-b.h/2)*size.height),
+                Size(b.w*size.width,b.h*size.height),style=Stroke(2.dp.toPx()))
         }
     }
 }
