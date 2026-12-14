@@ -16,6 +16,19 @@ fun color(pixel: Int): Hue {
 
 class Patch(val w: Int, val h: Int, private val rgb: IntArray) {
     // Use the tight lit extent inside the housing, not the full detector box.
+    // A clipped white core can erase the arrow. Do not guess its shape.
+    fun clipped():Boolean = rgb.count {
+        (it shr 16 and 255)>244 && (it shr 8 and 255)>244 && (it and 255)>244
+    } > rgb.size*.22
+
+    fun dominant():Hue {
+        val counts=IntArray(4)
+        for(p in rgb) counts[color(p).ordinal]++
+        val best=(0..2).maxBy { counts[it] }
+        if(counts[best]<5 || counts[best]*1.25<counts.take(3).sum()) return Hue.OFF
+        return Hue.entries[best]
+    }
+
     fun signal(): Pair<Hue,Way> {
         val counts = IntArray(4)
         val mask = IntArray(rgb.size) { color(rgb[it]).ordinal.also { k -> counts[k]++ } }

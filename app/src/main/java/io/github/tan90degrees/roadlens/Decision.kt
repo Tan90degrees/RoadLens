@@ -22,13 +22,14 @@ class Decision(private val way: Way) {
     private var done = false
     private var moving = -1L
     private var samples = 0
+    private var dark = -1L
 
     private fun clear() {
-        red = -1; green = -1; anchor = null; locked = false; samples = 0
+        red = -1; green = -1; anchor = null; locked = false; samples = 0; dark = -1
     }
 
     // null means insufficient visual texture or discontinuous video.
-    fun step(t: Long, still: Boolean?, lamps: List<Lamp>): Result {
+    fun step(t: Long, still: Boolean?, lamps: List<Lamp>, lane: Lane? = null, strict: Boolean = false): Result {
         if (last >= 0 && t-last !in 1..500) {
             clear(); stop = -1; moving = -1
         }
@@ -45,8 +46,18 @@ class Decision(private val way: Way) {
         if (done) return Result("本轮已提醒")
         if (stop < 0) stop = t
         if (t-stop < 2000) return Result("确认静止中")
+        if (strict && lane == null) { clear(); return Result("未确认车道线") }
         val lamp = lamps.filter { it.way == way }.singleOrNull()
-        if (lamp == null || lamp.score < .45f || lamps.any { it.way == Way.OTHER } ||
+        // Tolerate a single dark exposure of a still-detected housing only.
+        val only=lamps.singleOrNull()
+        if (only!=null && only.way==Way.OTHER && only.hue==Hue.OFF && only.score>=.6f &&
+            locked && anchor?.matches(only.box)==true && dark<0 && (lane==null || lane.accepts(only.box))) {
+            dark=t; green=-1; samples=0
+            return Result("疑似频闪，暂停确认")
+        }
+        if (dark>=0 && t-dark>220) clear()
+        dark=-1
+        if (lamp == null || lamp.score < .45f || (lane!=null && !lane.accepts(lamp.box)) || lamps.any { it.way == Way.OTHER } ||
             (way == Way.ROUND && lamps.size != 1) ||
             (anchor?.matches(lamp.box) == false)) {
             clear()

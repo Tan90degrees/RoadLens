@@ -84,6 +84,13 @@ class LensService:LifecycleService() {
                         } catch(e:Exception) { fail(e) } finally { proxy.close() }
                     }
                     val cam=provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,analysis)
+                    val exposure=cam.cameraInfo.exposureState
+                    if(getSharedPreferences("lens",MODE_PRIVATE).getBoolean("night",false) &&
+                        exposure.isExposureCompensationSupported && exposure.exposureCompensationRange.lower<0) {
+                        val step=exposure.exposureCompensationStep.toFloat()
+                        if(step>0) cam.cameraControl.setExposureCompensationIndex(
+                            (-.7f/step).toInt().coerceIn(exposure.exposureCompensationRange.lower,-1))
+                    }
                     cam.cameraInfo.cameraState.observe(this) {
                         if(it.error!=null) fail(IllegalStateException("相机不可用，错误码 "+it.error?.code))
                     }

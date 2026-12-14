@@ -53,7 +53,22 @@ class MainActivity:ComponentActivity() {
         val screen by Monitor.view.collectAsState()
         val scope=rememberCoroutineScope()
         var replay by remember { mutableStateOf<Job?>(null) }
-        val busy=active || replay!=null
+        var importing by remember { mutableStateOf(false) }
+        var installed by remember { mutableStateOf(TrafficRules.model(this).isFile) }
+        var options by remember { mutableStateOf(false) }
+        val busy=active || replay!=null || importing
+        val importer=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if(uri!=null && !busy) scope.launch {
+                importing=true
+                try {
+                    withContext(Dispatchers.IO) { TrafficRules.install(this@MainActivity,uri) }
+                    installed=true
+                    Monitor.view.value=Screen("校验通过，请开启 TrafficRules")
+                } catch(e:Exception) {
+                    Monitor.view.value=Screen("导入失败，请使用 v2.0.0 detection-fp32.onnx")
+                } finally { importing=false }
+            }
+        }
         val service=Intent(this,LensService::class.java)
         fun begin() {
             startForegroundService(service.putExtra("way",way.name).putExtra("lead",lead).putExtra("voice",voice))
@@ -81,6 +96,7 @@ class MainActivity:ComponentActivity() {
             Text(if(r==null) "固定手机，确保前方灯组清晰可见" else
                 "分析 ${r.ms} ms    ·    ${r.lamps.size} 个候选灯组    ·    "+
                     when(r.still) { true->"画面稳定"; false->"画面移动"; null->"状态未知" },color=muted)
+            if(r!=null) Text(r.engine+"  ·  "+(if(r.lane!=null) "双侧车道线" else "车道未知"),color=mint,fontSize=13.sp)
             r?.lamps?.take(4)?.forEach {
                 Text("${it.way.label}  ${it.hue.label}    检测 ${(it.score*100).toInt()}%"+
                     (it.seconds?.let { n->"    试读 $n 秒" } ?: ""),color=it.hue.tint())
@@ -102,7 +118,25 @@ class MainActivity:ComponentActivity() {
                 Text("离线语音（默认提示音）",Modifier.weight(1f))
                 Switch(voice,{ voice=it; prefs.edit().putBoolean("voice",it).apply() },enabled=!busy)
             }
-            Button(onClick={
+            TextButton({ options=!options }) { Text(if(options) "收起识别设置" else "模型、加速与夜间设置") }
+            if(options) {
+                @Composable fun setting(key:String,title:String,initial:Boolean=false) {
+                    var enabled by remember(key) { mutableStateOf(prefs.getBoolean(key,initial)) }
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                        Text(title,Modifier.weight(1f))
+                        Switch(enabled,{ enabled=it; prefs.edit().putBoolean(key,it).apply() },enabled=!busy)
+                    }
+                }
+                setting("zoom","远灯分区复检",true)
+                setting("strict","无可靠车道线时静默")
+                setting("night","夜间降低曝光 · 相机支持时")
+                setting("gpu","GPU · 通用物体检测")
+                setting("npu","NNAPI · 尝试硬件加速 ONNX")
+                Text("实际分配由设备驱动决定，部分算子可能使用 CPU。",fontSize=13.sp,color=muted)
+                if(installed) setting("custom","使用 TrafficRules v2.0.0")
+                OutlinedButton({ importer.launch(arrayOf("*/*")) },enabled=!busy) { Text("导入 detection-fp32.onnx") }
+            }
+            Button(enabled=!importing,onClick={
                 when {
                     active -> stopService(service)
                     replay!=null -> replay?.cancel()
@@ -148,6 +182,13 @@ class MainActivity:ComponentActivity() {
             Box(Modifier.aspectRatio(frame.width.toFloat()/frame.height)) {
                 Image(frame.asImageBitmap(),null,Modifier.fillMaxSize())
                 Canvas(Modifier.fillMaxSize()) {
+                    s.reading?.lane?.let { lane ->
+                        fun edge(bottom:Float,top:Float)=drawLine(mint,
+                            Offset(bottom*size.width,82f/90*size.height),
+                            Offset(top*size.width,51f/90*size.height),2.dp.toPx())
+                        edge(lane.lx,lane.topL)
+                        edge(lane.rx,lane.topR)
+                    }
                     s.reading?.lamps?.forEach {
                         val b=it.box
                         drawRect(it.hue.tint(),Offset((b.x-b.w/2)*size.width,(b.y-b.h/2)*size.height),
