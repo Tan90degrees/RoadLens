@@ -33,3 +33,8 @@ google-services.json
 
 # Android Profiling
 *.hprof
+/app/src/main/assets/road.tflite
+/app/src/main/assets/lamp.onnx
+/app/src/main/assets/lamp.tflite
+/app/src/main/assets/traffic.rlp
+tools/__pycache__/

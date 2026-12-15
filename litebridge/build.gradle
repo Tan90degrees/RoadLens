@@ -1,0 +1,20 @@
+plugins { id 'com.android.library' version '8.7.3' }
+android {
+    namespace 'io.github.tan90degrees.lite'
+    compileSdk 35
+    defaultConfig { minSdk 29 }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.25'
+    runtimeOnly 'com.qualcomm.qti:qnn-runtime:2.53.0'
+    ['litert','litert-gpu','litert-npu-runtime-qualcomm','litert-npu-runtime-mediatek'].each {
+        implementation("com.google.ai.edge.litert:$it:2.4.2") {
+            exclude group: 'androidx.lifecycle', module: 'lifecycle-runtime'
+            exclude group: 'com.google.android.play', module: 'ai-delivery'
+        }
+    }
+}
