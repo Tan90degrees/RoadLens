@@ -10,8 +10,17 @@ import android.os.*
 import android.speech.tts.TextToSpeech
 import android.util.Size
 import android.util.Rational
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.lifecycle.Observer
 import android.view.Surface
 import androidx.camera.core.*
+import androidx.camera.core.Camera
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
@@ -25,6 +34,14 @@ internal data class Screen(val message:String="等待启动", val frame:Bitmap?=
 internal object Monitor {
     val live=MutableStateFlow(false)
     val view=MutableStateFlow(Screen())
+    val camera=MutableStateFlow(CameraStatus())
+    var commands:CameraCommands?=null
+    var layout:CameraLayout?=null
+        set(value) {
+            if(field==value) return
+            field=value
+            commands?.layoutChanged()
+        }
     // Only the UI thread touches these references. Release on composition disposal.
     var surface:Preview.SurfaceProvider?=null
         set(value) { field=value; stream?.setSurfaceProvider(value) }
@@ -42,7 +59,8 @@ fun thumbnail(b:Bitmap):Bitmap {
         else Bitmap.createScaledBitmap(b,(scale*b.width).toInt(),(scale*b.height).toInt(),true)
 }
 
-class LensService:LifecycleService() {
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+class LensService:LifecycleService(),CameraCommands {
     private val worker=Executors.newSingleThreadExecutor()
     private val main=Handler(Looper.getMainLooper())
     private var vision:Vision?=null
@@ -53,7 +71,21 @@ class LensService:LifecycleService() {
     @Volatile private var closed=false
     private var last=-1000L
     private var interval=80L
-    private val meter=AnalysisMeter()
+    private var meter=AnalysisMeter()
+    private val gate=SceneGate()
+    @Volatile private var binding=0L
+    private var analyzedSerial=-1L
+    private var bound:Camera?=null
+    private var choice=autoLens
+    private var layout:CameraLayout?=null
+    private var way=Way.UP
+    private var follow=false
+    private val prefs by lazy { getSharedPreferences("lens",MODE_PRIVATE) }
+    private var zoomObserver:Observer<ZoomState>?=null
+    private var cameraObserver:Observer<CameraState>?=null
+    private var zoomIntent=0L
+    private var zoomAwaiting=false
+    private var physicalReported:String?=null
 
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
         super.onStartCommand(intent,flags,startId)
@@ -69,8 +101,10 @@ class LensService:LifecycleService() {
                 .setContentTitle("RoadLens · 视觉观察中").setContentIntent(open)
                 .setOngoing(true).addAction(Notification.Action.Builder(null,"停止",stop).build()).build())
             Monitor.live.value=true
-            val way=Way.valueOf(intent.getStringExtra("way") ?: "UP")
-            val follow=intent.getBooleanExtra("lead",false)
+            way=Way.valueOf(intent.getStringExtra("way") ?: "UP")
+            follow=intent.getBooleanExtra("lead",false)
+            Monitor.commands=this
+            Monitor.camera.value=CameraStatus(key=prefs.getString("camera.lens",AUTO_CAMERA) ?: AUTO_CAMERA)
             Monitor.view.value=Screen("正在启动相机")
             tone=runCatching { ToneGenerator(AudioManager.STREAM_MUSIC,75) }.getOrNull()
             if(intent.getBooleanExtra("voice",false)) {
@@ -87,51 +121,233 @@ class LensService:LifecycleService() {
                 if (!closed) try {
                     val provider=future.get()
                     camera=provider
-                    val display=getSystemService(android.hardware.display.DisplayManager::class.java)
-                        .getDisplay(android.view.Display.DEFAULT_DISPLAY)
-                    val rotation=display?.rotation ?: Surface.ROTATION_0
-                    val portrait=resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_PORTRAIT
-                    val viewport=ViewPort.Builder(if(portrait) Rational(9,16) else Rational(16,9),rotation)
-                        .setScaleType(ViewPort.FILL_CENTER).build()
-                    val preview=Preview.Builder().setTargetRotation(rotation).build()
-                    Monitor.stream=preview
-                    @Suppress("DEPRECATION")
-                    val analysis=ImageAnalysis.Builder().setTargetRotation(rotation).setTargetResolution(Size(1920,1080))
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-                    analysis.setAnalyzer(worker) { proxy ->
-                        try {
-                            if(!closed) analyze(proxy,way,follow)
-                        } catch(e:Exception) { fail(e) } finally { proxy.close() }
-                    }
-                    val group=UseCaseGroup.Builder().setViewPort(viewport).addUseCase(preview).addUseCase(analysis).build()
-                    val cam=provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,group)
-                    val exposure=cam.cameraInfo.exposureState
-                    if(getSharedPreferences("lens",MODE_PRIVATE).getBoolean("night",false) &&
-                        exposure.isExposureCompensationSupported && exposure.exposureCompensationRange.lower<0) {
-                        val step=exposure.exposureCompensationStep.toFloat()
-                        if(step>0) cam.cameraControl.setExposureCompensationIndex(
-                            (-.7f/step).toInt().coerceIn(exposure.exposureCompensationRange.lower,-1))
-                    }
-                    cam.cameraInfo.cameraState.observe(this) {
-                        if(it.error!=null) fail(IllegalStateException("相机不可用，错误码 "+it.error?.code))
-                    }
+                    val key=prefs.getString("camera.lens",AUTO_CAMERA)
+                    val selected=lensCatalog(this).firstOrNull { it.key==key } ?: autoLens
+                    bindWithRecovery(selected,if(selected.key!=key) "保存的镜头已不可用，已恢复自动" else null)
                 } catch(e:Exception) { fail(e) }
             },ContextCompat.getMainExecutor(this))
         } catch(e:Exception) { fail(e) }
         return START_NOT_STICKY
     }
 
-    private fun fail(e:Exception) {
+    private fun currentLayout():CameraLayout {
+        Monitor.layout?.let { return it }
+        val display=getSystemService(android.hardware.display.DisplayManager::class.java)
+            .getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        return CameraLayout(display?.rotation ?: Surface.ROTATION_0,
+            resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE)
+    }
+
+    private fun detach() {
+        binding++
+        zoomIntent++
+        zoomAwaiting=false
+        gate.begin()
+        bound?.let { cam ->
+            zoomObserver?.let { cam.cameraInfo.zoomState.removeObserver(it) }
+            cameraObserver?.let { cam.cameraInfo.cameraState.removeObserver(it) }
+        }
+        zoomObserver=null; cameraObserver=null
+        bound=null
+        Monitor.stream=null
+        camera?.unbindAll()
+    }
+
+    private fun invalidate(message:String) {
+        gate.begin()
+        Monitor.view.value=Screen(message)
+        tts?.stop()
+        tone?.stopTone()
+    }
+
+    override fun select(key:String) {
+        if(closed || camera==null || bound==null || !Monitor.camera.value.ready) return
+        val selected=lensCatalog(this).firstOrNull { it.key==key }
+        if(selected==null) {
+            Monitor.camera.value=Monitor.camera.value.copy(notice="系统不再提供该镜头")
+            return
+        }
+        if(selected.key!=choice.key) bindWithRecovery(selected)
+    }
+
+    override fun layoutChanged() {
+        if(!closed && camera!=null && layout!=currentLayout()) bindWithRecovery(choice)
+    }
+
+    private fun bindWithRecovery(selected:LensOption, notice:String?=null) {
+        try { bind(selected,notice) }
+        catch(e:Exception) {
+            val why="无法使用 ${selected.label} · ${e.message ?: e.javaClass.simpleName}"
+            val fallback=autoLens
+            if(selected.key!=fallback.key) {
+                try { bind(fallback,"$why；已恢复 ${fallback.label}"); return }
+                catch(_:Exception) { }
+            }
+            fail(IllegalStateException(why,e))
+        }
+    }
+
+    private fun bind(selected:LensOption,notice:String?) {
+        val provider=requireNotNull(camera)
+        invalidate("正在切换相机 · "+selected.label)
+        detach()
+        val newLayout=currentLayout()
+        val token=binding
+        layout=newLayout
+        Monitor.camera.value=CameraStatus(key=selected.key,pending=true,notice=notice)
+        // Same viewport, rotation and physical stream for preview and analysis.
+        val viewport=ViewPort.Builder(if(newLayout.landscape) Rational(16,9) else Rational(9,16),newLayout.rotation)
+            .setScaleType(ViewPort.FILL_CENTER).build()
+        val previewBuilder=Preview.Builder().setTargetRotation(newLayout.rotation)
+        @Suppress("DEPRECATION")
+        val analysisBuilder=ImageAnalysis.Builder().setTargetRotation(newLayout.rotation)
+            .setTargetResolution(if(newLayout.landscape) Size(1920,1080) else Size(1080,1920))
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+        val previewInterop=Camera2Interop.Extender(previewBuilder)
+        val analysisInterop=Camera2Interop.Extender(analysisBuilder)
+        selected.physicalId?.let {
+            previewInterop.setPhysicalCameraId(it)
+            analysisInterop.setPhysicalCameraId(it)
+        }
+        physicalReported=null
+        // A logical camera can switch sensor internally while zooming. The metadata is
+        // advisory; it is not proof of which sensor produced a pinned output stream.
+        analysisInterop.setSessionCaptureCallback(object:CameraCaptureSession.CaptureCallback() {
+            private var seen:String?=null
+            override fun onCaptureCompleted(session:CameraCaptureSession,request:CaptureRequest,result:TotalCaptureResult) {
+                val id=if(selected.physicalId!=null) {
+                    // A physical capture result is positive evidence for this requested sensor.
+                    selected.physicalId.takeIf { result.physicalCameraResults.containsKey(it) }
+                } else result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                if(id==null) return
+                if(id==seen) return
+                seen=id
+                main.post {
+                    if(closed || binding!=token) return@post
+                    val old=physicalReported
+                    physicalReported=id
+                    if(old!=null && old!=id && !zoomAwaiting) {
+                        gate.settling(SystemClock.elapsedRealtime())
+                        Monitor.view.value=Screen("镜头视场已变化，重新确认")
+                        tts?.stop(); tone?.stopTone()
+                    }
+                    Monitor.camera.value=Monitor.camera.value.copy(observedPhysical=id)
+                }
+            }
+        })
+        val preview=previewBuilder.build()
+        val analysis=analysisBuilder.build()
+        analysis.setAnalyzer(worker) { proxy ->
+            try {
+                if(!closed && binding==token) analyze(proxy,token)
+            } catch(e:Exception) { if(binding==token) fail(e,token) } finally { proxy.close() }
+        }
+        val selector=selected.cameraId?.let { id ->
+            CameraSelector.Builder().requireLensFacing(CameraSelector.LENS_FACING_BACK)
+                .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId==id } }
+                .build()
+        } ?: CameraSelector.DEFAULT_BACK_CAMERA
+        val group=UseCaseGroup.Builder().setViewPort(viewport).addUseCase(preview).addUseCase(analysis).build()
+        val cam=provider.bindToLifecycle(this,selector,group)
+        choice=selected
+        bound=cam
+        Monitor.stream=preview
+        prefs.edit().putString("camera.lens",selected.key).apply()
+        val exposure=cam.cameraInfo.exposureState
+        if(prefs.getBoolean("night",false) && exposure.isExposureCompensationSupported && exposure.exposureCompensationRange.lower<0) {
+            val step=exposure.exposureCompensationStep.toFloat()
+            if(step>0) cam.cameraControl.setExposureCompensationIndex(
+                (-.7f/step).toInt().coerceIn(exposure.exposureCompensationRange.lower,-1))
+        }
+        // Report only actual driver range; physical streams can have device-specific zoom behavior.
+        fun range(state:ZoomState?)=ZoomRange.reported(state?.minZoomRatio ?: 1f,state?.maxZoomRatio ?: 1f,selected.physicalId!=null)
+        val initial=cam.cameraInfo.zoomState.value
+        val limits=range(initial)
+        Monitor.camera.value=CameraStatus(selected.key,true,limits,initial?.zoomRatio ?: 1f,true,notice=notice,boundCameraId=Camera2CameraInfo.from(cam.cameraInfo).cameraId)
+        zoomObserver=Observer { state ->
+            if(binding==token && !closed) {
+                val current=Monitor.camera.value
+                Monitor.camera.value=current.copy(range=range(state),zoom=state.zoomRatio)
+            }
+        }
+        cam.cameraInfo.zoomState.observe(this,requireNotNull(zoomObserver))
+        cameraObserver=Observer { state ->
+            val error=state.error ?: return@Observer
+            if(binding!=token || closed) return@Observer
+            // Avoid rebinding inside a LiveData callback.
+            main.post {
+                if(binding!=token || closed) return@post
+                if(choice.key!=AUTO_CAMERA) bindWithRecovery(autoLens,"镜头 ${choice.label} 打开失败（${error.code}），已恢复自动")
+                else fail(IllegalStateException("相机不可用，错误码 ${error.code}"),token)
+            }
+        }
+        cam.cameraInfo.cameraState.observe(this,requireNotNull(cameraObserver))
+        applyZoom(limits.clamp(prefs.getFloat("camera.zoom.${selected.key}",1f)),true)
+    }
+
+    override fun zoom(value:Float) { applyZoom(value,false) }
+
+    private fun applyZoom(value:Float,initial:Boolean) {
+        val cam=bound ?: return
+        if(closed) return
+        val status=Monitor.camera.value
+        val target=status.range.clamp(value)
+        if(!initial && !status.pending && gate.accepts(gate.state.serial,SystemClock.elapsedRealtime()) && kotlin.math.abs(target-status.zoom)<.001f) return
+        val ticket=++zoomIntent
+        zoomAwaiting=true
+        val token=binding
+        invalidate("正在调整视场 · "+zoomLabel(target))
+        val serial=gate.state.serial
+        Monitor.camera.value=status.copy(pending=true)
+        fun complete(error:String?) {
+            if(closed || token!=binding || ticket!=zoomIntent) return
+            zoomAwaiting=false
+            val actual=cam.cameraInfo.zoomState.value?.zoomRatio ?: status.zoom
+            if(error==null) prefs.edit().putFloat("camera.zoom.${choice.key}",target).apply()
+            Monitor.camera.value=Monitor.camera.value.copy(zoom=actual,pending=false,
+                notice=error ?: (if(initial) status.notice else null))
+            gate.finish(serial,SystemClock.elapsedRealtime())
+            Monitor.view.value=Screen(if(error==null) "重新确认信号灯" else error)
+        }
+        if(status.range.min==status.range.max) {
+            complete(null); return
+        }
+        try {
+            val future=cam.cameraControl.setZoomRatio(target)
+            main.postDelayed({
+                if(!closed && binding==token && zoomIntent==ticket && Monitor.camera.value.pending) {
+                    // Keep analysis blocked if the driver does not acknowledge the request.
+                    Monitor.camera.value=Monitor.camera.value.copy(pending=false,
+                        notice="相机变焦未确认，请重新调整或切换镜头")
+                    Monitor.view.value=Screen("等待相机确认变焦")
+                }
+            },3000)
+            future.addListener({
+                val error=runCatching { future.get() }.exceptionOrNull()
+                complete(error?.let { "变焦未生效 · ${it.cause?.message ?: it.message}" })
+            },ContextCompat.getMainExecutor(this))
+        } catch(e:Exception) { complete("变焦未生效 · ${e.message}") }
+    }
+
+    private fun fail(e:Exception,token:Long=binding) {
         main.post {
-            if (!closed) {
+            if (!closed && binding==token) {
                 Monitor.view.value=Screen("识别中止 · "+(e.message ?: e.javaClass.simpleName))
                 stopSelf()
             }
         }
     }
 
-    private fun analyze(proxy:ImageProxy,way:Way,follow:Boolean) {
+    private fun analyze(proxy:ImageProxy,token:Long) {
         val t=SystemClock.elapsedRealtime()
+        val serial=gate.state.serial
+        if(!gate.accepts(serial,t) || binding!=token) return
+        if(analyzedSerial!=serial) {
+            vision?.resetGeometry()
+            analyzedSerial=serial
+            last=-1000L
+            meter=AnalysisMeter()
+        }
         if(t-last<interval) return
         last=t
         val heat=getSystemService(PowerManager::class.java).currentThermalStatus
@@ -153,7 +369,7 @@ class LensService:LifecycleService() {
                 else -> 65L
             }
             main.post {
-                if(!closed) {
+                if(!closed && binding==token && gate.accepts(serial,SystemClock.elapsedRealtime())) {
                     Monitor.view.value=Screen(way.label+" · "+reading.result.status,null,reading,ratio,t)
                     reading.result.cue?.takeIf { SystemClock.elapsedRealtime()-t<500 }?.let {
                         if(!spoken || tts?.speak(it,TextToSpeech.QUEUE_FLUSH,null,"cue")!=TextToSpeech.SUCCESS)
@@ -166,8 +382,9 @@ class LensService:LifecycleService() {
 
     override fun onDestroy() {
         closed=true
-        Monitor.stream=null
-        camera?.unbindAll()
+        Monitor.commands=null
+        detach()
+        Monitor.camera.value=CameraStatus(key=prefs.getString("camera.lens",AUTO_CAMERA) ?: AUTO_CAMERA)
         worker.execute { vision?.close() }
         worker.shutdown()
         tts?.stop(); tts?.shutdown(); tone?.release()

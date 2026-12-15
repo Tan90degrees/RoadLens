@@ -8,7 +8,7 @@ import kotlin.math.*
 data class Reading(val lamps:List<Lamp>, val result:Result, val ms:Long, val still:Boolean?,
     val lane:Lane?,val engine:String)
 
-internal class Vision(private val context: Context, way: Way, private val follow: Boolean,
+internal class Vision(private val context: Context, private val way: Way, private val follow: Boolean,
     specialist:Specialist<Bitmap>?=null, reviewer:SceneReviewer<Bitmap>?=null) : AutoCloseable {
     private val prefs=context.getSharedPreferences("lens",Context.MODE_PRIVATE)
     private val useDriver=prefs.getBoolean("npu",false)
@@ -23,8 +23,8 @@ internal class Vision(private val context: Context, way: Way, private val follow
     private val traffic=if(custom) Network(context,Model.TRAFFIC,gpu,useDriver,weights) else null
     private val bulbs=Network(context,Model.LAMP,gpu,useDriver)
     private val stage=SecondStage(specialist ?: Specialist(::recognize), reviewer)
-    private val plan=SearchPlan()
-    private val tracker=RegionTracker()
+    private var plan=SearchPlan()
+    private var tracker=RegionTracker()
     private var nextLead=-1L
     private var templateUsed=false
     private val small=Bitmap.createBitmap(LaneFit.W,LaneFit.H,Bitmap.Config.ARGB_8888)
@@ -32,10 +32,23 @@ internal class Vision(private val context: Context, way: Way, private val follow
     private val scalePaint=android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
     private val rgb=IntArray(LaneFit.W*LaneFit.H)
     private val road=if(!custom || follow) Network(context,Model.ROAD,gpu,useDriver) else null
-    private val decision=Decision(way)
-    private val lead=Lead()
-    private val motion=Motion()
-    private val calibration=RoadCalibration()
+    private var decision=Decision(way)
+    private var lead=Lead()
+    private var motion=Motion()
+    private var calibration=RoadCalibration()
+
+    // Camera/lens/zoom changes invalidate position and temporal state, while compiled
+    // networks can remain on the same analysis thread.
+    fun resetGeometry() {
+        plan=SearchPlan()
+        tracker=RegionTracker()
+        decision=Decision(way)
+        lead=Lead()
+        motion=Motion()
+        calibration=RoadCalibration()
+        stage.reset()
+        nextLead=-1L
+    }
 
     private fun Bitmap.patch(r: Rect): Patch {
         val data=IntArray(r.width()*r.height())
