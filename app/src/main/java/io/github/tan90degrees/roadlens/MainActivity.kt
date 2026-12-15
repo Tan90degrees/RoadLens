@@ -98,6 +98,7 @@ class MainActivity:ComponentActivity() {
         val prefs=remember { getSharedPreferences("lens",MODE_PRIVATE) }
         var way by remember { mutableStateOf(Way.valueOf(prefs.getString("way","UP")!!)) }
         var lead by remember { mutableStateOf(prefs.getBoolean("lead",false)) }
+        var audio by remember { mutableStateOf(prefs.getBoolean("fusion.audio",false)) }
         var voice by remember { mutableStateOf(prefs.getBoolean("voice",false)) }
         val active by Monitor.live.collectAsState()
         val camera by Monitor.camera.collectAsState()
@@ -211,10 +212,14 @@ class MainActivity:ComponentActivity() {
                 }
             }
             Row(verticalAlignment=Alignment.CenterVertically) {
-                Text("前车移动提醒 · 实验",Modifier.weight(1f))
+                Text("结合前车状态（增加推理）",Modifier.weight(1f))
                 Switch(lead,{ lead=it; prefs.edit().putBoolean("lead",it).apply() },enabled=!busy)
             }
             Row(verticalAlignment=Alignment.CenterVertically) {
+                Text("综合提醒声音 · 实验",Modifier.weight(1f))
+                Switch(audio,{ audio=it; prefs.edit().putBoolean("fusion.audio",it).apply() },enabled=!busy)
+            }
+            if(audio) Row(verticalAlignment=Alignment.CenterVertically) {
                 Text("离线语音（默认提示音）",Modifier.weight(1f))
                 Switch(voice,{ voice=it; prefs.edit().putBoolean("voice",it).apply() },enabled=!busy)
             }
@@ -228,7 +233,6 @@ class MainActivity:ComponentActivity() {
                     }
                 }
                 setting("zoom","远灯左右交替复检",true)
-                setting("strict","无可靠车道线时静默")
                 setting("night","夜间降低曝光 · 相机支持时")
                 setting("gpu","GPU · 内置及外置模型")
                 setting("npu","NPU · 优先尝试芯片加速")
@@ -251,7 +255,8 @@ class MainActivity:ComponentActivity() {
             Text("实验版本，仅供驻车测试。可能误认行人灯或其他车道信号，请以现场交通指示为准。",color=muted,fontSize=13.sp)
         }
         @Composable fun Status() {
-            if(!landscape) Text(screen.message,fontSize=20.sp)
+            if(!landscape) Text(screen.message,fontSize=20.sp,
+                color=if(screen.reading?.trafficState?.caution==true) Color(0xffffcb55) else Color.Unspecified)
             screen.roadScene?.let { scene ->
                 Text("近侧车道线  左 ${(scene.left*100).toInt()}%   右 ${(scene.right*100).toInt()}%"+
                      "    前车 ${(scene.lead*100).toInt()}%",color=mint)
@@ -259,6 +264,13 @@ class MainActivity:ComponentActivity() {
                      " · 青色为车道线，黄色为道路边界 · 仅供回放分析",fontSize=13.sp,color=muted)
             }
             val r=screen.reading
+            r?.trafficState?.let { state ->
+                val signal=if(state.hue==Hue.OFF) "未确认" else "候选 "+state.hue.label
+                Text("本车 · "+state.ego.label+"   |   车道线 · "+(if(state.lane) "稳定" else "未确认"),
+                    color=muted,fontSize=13.sp)
+                Text("信号灯 · "+signal+(state.lead?.let { "   |   前车 · "+it.label } ?: ""),
+                    color=if(state.caution) Color(0xffffcb55) else muted,fontSize=13.sp)
+            }
             if(screen.roadScene==null) Text(if(r==null) "固定手机，确保前方灯组清晰可见" else
                 "分析 ${r.ms} ms    ·    ${r.lamps.size} 个候选灯组    ·    "+
                     when(r.still) { true->"画面稳定"; false->"画面移动"; null->"状态未知" },color=muted)
@@ -296,7 +308,8 @@ class MainActivity:ComponentActivity() {
                 Row(Modifier.weight(1f).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1.6f).fillMaxHeight(),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                         Preview(screen,active,Modifier.weight(1f).fillMaxWidth())
-                        Text(screen.message,fontSize=15.sp,maxLines=2)
+                        Text(screen.message,fontSize=15.sp,maxLines=2,
+                            color=if(screen.reading?.trafficState?.caution==true) Color(0xffffcb55) else Color.Unspecified)
                         screen.reading?.engine?.substringBefore('\n')?.let {
                             Text(it,fontSize=12.sp,color=mint,maxLines=1)
                         }
@@ -361,7 +374,7 @@ class MainActivity:ComponentActivity() {
                         val thumb=thumbnail(frame)
                         val r=engine.read(frame,t)
                         if(r.result.cue!=null) events++
-                        Monitor.view.value=Screen("回放 ${t/1000}s · $events 次 · "+(r.result.cue ?: r.result.status),thumb,r)
+                        Monitor.view.value=Screen("回放 ${t/1000}s · $events 次提醒候选 · "+(r.result.cue ?: r.result.status),thumb,r)
                     } finally { frame.recycle() }
                 }
             }

@@ -67,6 +67,7 @@ class LensService:LifecycleService(),CameraCommands {
     private var camera:ProcessCameraProvider?=null
     private var tts:TextToSpeech?=null
     private var spoken=false
+    private var audio=false
     private var tone:ToneGenerator?=null
     @Volatile private var closed=false
     private var last=-1000L
@@ -106,8 +107,9 @@ class LensService:LifecycleService(),CameraCommands {
             Monitor.commands=this
             Monitor.camera.value=CameraStatus(key=prefs.getString("camera.lens",AUTO_CAMERA) ?: AUTO_CAMERA)
             Monitor.view.value=Screen("正在启动相机")
-            tone=runCatching { ToneGenerator(AudioManager.STREAM_MUSIC,75) }.getOrNull()
-            if(intent.getBooleanExtra("voice",false)) {
+            audio=prefs.getBoolean("fusion.audio",false)
+            if(audio) tone=runCatching { ToneGenerator(AudioManager.STREAM_MUSIC,75) }.getOrNull()
+            if(audio && intent.getBooleanExtra("voice",false)) {
                 tts=TextToSpeech(this) { status ->
                     main.post {
                         val local=tts?.voices?.firstOrNull { !it.isNetworkConnectionRequired && it.locale.language==Locale.CHINESE.language }
@@ -371,9 +373,9 @@ class LensService:LifecycleService(),CameraCommands {
             main.post {
                 if(!closed && binding==token && gate.accepts(serial,SystemClock.elapsedRealtime())) {
                     Monitor.view.value=Screen(way.label+" · "+reading.result.status,null,reading,ratio,t)
-                    reading.result.cue?.takeIf { SystemClock.elapsedRealtime()-t<500 }?.let {
+                    reading.result.cue?.takeIf { audio && SystemClock.elapsedRealtime()-t<500 }?.let {
                         if(!spoken || tts?.speak(it,TextToSpeech.QUEUE_FLUSH,null,"cue")!=TextToSpeech.SUCCESS)
-                            tone?.startTone(if(it.startsWith("前车")) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_BEEP2,400)
+                            tone?.startTone(if(it.contains("前车")) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_BEEP2,400)
                     }
                 }
             }

@@ -6,13 +6,12 @@ import android.graphics.Rect
 import kotlin.math.*
 
 data class Reading(val lamps:List<Lamp>, val result:Result, val ms:Long, val still:Boolean?,
-    val lane:Lane?,val engine:String)
+    val lane:Lane?,val engine:String,val trafficState:TrafficState?=null)
 
 internal class Vision(private val context: Context, private val way: Way, private val follow: Boolean,
     specialist:Specialist<Bitmap>?=null, reviewer:SceneReviewer<Bitmap>?=null) : AutoCloseable {
     private val prefs=context.getSharedPreferences("lens",Context.MODE_PRIVATE)
     private val useDriver=prefs.getBoolean("npu",false)
-    private val strict=prefs.getBoolean("strict",false)
     private val zoom=prefs.getBoolean("zoom",true)
     private val gpu=prefs.getBoolean("gpu",false)
     private val weights=if(prefs.getBoolean("custom",false)) {
@@ -26,14 +25,16 @@ internal class Vision(private val context: Context, private val way: Way, privat
     private var plan=SearchPlan()
     private var tracker=RegionTracker()
     private var nextLead=-1L
+    private var lastLead=LeadMotion.UNKNOWN
     private var templateUsed=false
     private val small=Bitmap.createBitmap(LaneFit.W,LaneFit.H,Bitmap.Config.ARGB_8888)
     private val canvas=android.graphics.Canvas(small)
     private val scalePaint=android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
     private val rgb=IntArray(LaneFit.W*LaneFit.H)
     private val road=if(!custom || follow) Network(context,Model.ROAD,gpu,useDriver) else null
-    private var decision=Decision(way)
-    private var lead=Lead()
+    private var fusion=TrafficFusion(way,follow)
+    private var lead=LeadTracking()
+    private var egoMotion=VisualMotion()
     private var motion=Motion()
     private var calibration=RoadCalibration()
 
@@ -42,13 +43,17 @@ internal class Vision(private val context: Context, private val way: Way, privat
     fun resetGeometry() {
         plan=SearchPlan()
         tracker=RegionTracker()
-        decision=Decision(way)
-        lead=Lead()
+        fusion=TrafficFusion(way,follow)
+        lead=LeadTracking()
+        egoMotion=VisualMotion()
+        lastLead=LeadMotion.UNKNOWN
         motion=Motion()
         calibration=RoadCalibration()
         stage.reset()
         nextLead=-1L
     }
+
+    private val vehicleLabels=setOf("car","bus","truck")
 
     private fun Bitmap.patch(r: Rect): Patch {
         val data=IntArray(r.width()*r.height())
@@ -122,6 +127,7 @@ internal class Vision(private val context: Context, private val way: Way, privat
             val c=rgb[(50+i/16*2)*90/100*160+x*4]
             ((c shr 16 and 255)+2*(c shr 8 and 255)+(c and 255))/4
         })
+        val ego=egoMotion.observe(t,rgb,calibration.stable,still)
         val prior=plan.reuse(t,still)?.let { tracks ->
             tracks.mapNotNull { lamp -> tracker.update(lamp.box,rgb)?.let { lamp.copy(box=it) } }
                 .takeIf { it.size==tracks.size }
@@ -145,22 +151,23 @@ internal class Vision(private val context: Context, private val way: Way, privat
                 stage.read(frame,target).ifEmpty { listOf(Lamp(housing.box,Hue.OFF,Way.OTHER,0f)) }
             }
         if(templateUsed || lamps.any { it.way==Way.OTHER || it.score<.45f }) plan.invalidate()
-        val signal=decision.step(t,still,lamps,lane,strict)
-        val departed=if(follow && (still!=true || (strict && lane==null))) {
-            nextLead=-1L
-            lead.left(t,null,null)
-        } else if(follow && (t>=nextLead || nextLead-t>300)) {
-            nextLead=t+220
-            val car=detect(frame).filter { (b,c) ->
-                c.first!="traffic light" && abs(b.x-(lane?.axis ?: .5f))<.13f && b.w>.15f && b.y>.38f
-            }.singleOrNull()?.first
-            lead.left(t,still,car)
-        } else false
-        val result=if(crowded) Result("灯组过多，暂停确认") else if (departed && signal.cue==null) Result("前车位置变化","前车移动，请注意观察") else signal
-        return Reading(lamps,result,(System.nanoTime()-start)/1000000,still,lane,
+        if(follow) {
+            if(ego!=EgoMotion.STOPPED || lane?.centered()!=true || crowded) {
+                nextLead=-1L
+                lastLead=lead.update(t,null)
+            } else if(t>=nextLead || nextLead-t>300) {
+                nextLead=t+220
+                val car=detect(frame).filter { (b,c) ->
+                    c.first in vehicleLabels && c.second>=.55f && lane.containsVehicle(b)
+                }.singleOrNull()?.first
+                lastLead=lead.update(t,car)
+            }
+        }
+        val state=fusion.step(t,ego,lane,lamps,lastLead.takeIf { follow })
+        return Reading(lamps,state.result,(System.nanoTime()-start)/1000000,still,lane,
             "方案 A · "+(if(prior!=null) "复用位置" else "定位 $scans 次")+
                 " · 复核 "+(if(crowded) 0 else boxes.size)+" 组\n"+
-                listOfNotNull(road?.report,traffic?.report,bulbs.report).joinToString("\n"))
+                listOfNotNull(road?.report,traffic?.report,bulbs.report).joinToString("\n"),state)
     }
     override fun close() {
         road?.close()
